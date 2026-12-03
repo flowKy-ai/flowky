@@ -84,14 +84,14 @@ jobs:
       # A reusable workflow's `run:` steps execute against the CALLER's
       # checkout, not the repository the workflow is defined in — so the script
       # is not on disk when another repo calls this. Fetch it explicitly, at the
-      # commit of this workflow file (`job_workflow_sha`; `GITHUB_WORKFLOW_REF`
-      # names the caller's workflow, not this one), so the script and the
-      # workflow can never drift apart.
+      # commit of this workflow file (`job.workflow_sha`; `github.sha` and
+      # `GITHUB_WORKFLOW_REF` name the caller's commit and workflow, not this
+      # one), so the script and the workflow can never drift apart.
       - name: Fetch FlowKy Bot
         uses: actions/checkout@v4
         with:
           repository: flowKy-ai/flowky
-          ref: ${{ github.job_workflow_sha || github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .flowky-bot
           persist-credentials: false
 
@@ -207,7 +207,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: flowKy-ai/flowky
-          ref: ${{ github.job_workflow_sha || github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .flowky-bot
           sparse-checkout: .github/scripts
           persist-credentials: false
