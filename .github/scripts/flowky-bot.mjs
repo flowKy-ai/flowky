@@ -251,13 +251,57 @@ function isolate(candidates, log) {
 /* -------------------------------------------------------------------- AI -- */
 
 /**
- * Optional. Without a key the report is still complete — the narrative is an
- * addition, never the substance. A tool that goes silent when an API is down is
- * not a tool you can rely on.
+ * Headers that authenticate to the Claude API, or null when none is configured.
+ *
+ * Either an API key, or no key at all: workload identity federation. GitHub
+ * issues this job a short-lived identity token, which Anthropic exchanges for
+ * an access token under a federation rule that names this repository and
+ * workflow. That needs the job permission `id-token: write`, which is why the
+ * workflow summarises in a job of its own, where no dependency code runs.
+ */
+async function claudeAuth() {
+  if (process.env.ANTHROPIC_API_KEY) {
+    return { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' };
+  }
+  const rule = process.env.ANTHROPIC_FEDERATION_RULE_ID;
+  const organization = process.env.ANTHROPIC_ORGANIZATION_ID;
+  if (!rule || !organization) return null;
+
+  const { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: bearer } = process.env;
+  if (!url || !bearer) throw new Error('federation needs the job permission `id-token: write`');
+  const audience = process.env.ANTHROPIC_AUDIENCE || 'https://api.anthropic.com';
+  const github = await fetch(`${url}&audience=${encodeURIComponent(audience)}`, {
+    headers: { authorization: `Bearer ${bearer}` },
+    signal: AbortSignal.timeout(30_000)
+  });
+  if (!github.ok) throw new Error(`GitHub identity token: HTTP ${github.status}`);
+  const { value: assertion } = await github.json();
+
+  const exchange = await fetch('https://api.anthropic.com/v1/oauth/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+      federation_rule_id: rule,
+      organization_id: organization,
+      ...(process.env.ANTHROPIC_SERVICE_ACCOUNT_ID ? { service_account_id: process.env.ANTHROPIC_SERVICE_ACCOUNT_ID } : {}),
+      ...(process.env.ANTHROPIC_WORKSPACE_ID ? { workspace_id: process.env.ANTHROPIC_WORKSPACE_ID } : {})
+    }),
+    signal: AbortSignal.timeout(30_000)
+  });
+  if (!exchange.ok) throw new Error(`token exchange: HTTP ${exchange.status} ${await exchange.text()}`);
+  const { access_token: token } = await exchange.json();
+  return { authorization: `Bearer ${token}`, 'anthropic-version': '2026-10-21' };
+}
+
+/**
+ * Optional. Without credentials the report is still complete — the narrative is
+ * an addition, never the substance. A tool that goes silent when an API is down
+ * is not a tool you can rely on, so a failure is logged and the report stands.
  */
 async function narrate(applied, held, vulnerable) {
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key || applied.length + held.length === 0) return null;
+  if (applied.length + held.length === 0) return null;
 
   const body = {
     model: 'claude-sonnet-5',
@@ -276,22 +320,34 @@ async function narrate(applied, held, vulnerable) {
   };
 
   try {
+    const auth = await claudeAuth();
+    if (!auth) return null;
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01'
-      },
+      headers: { 'content-type': 'application/json', ...auth },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(60_000)
     });
-    if (!res.ok) return null;
+    if (!res.ok) throw new Error(`messages: HTTP ${res.status} ${await res.text()}`);
     const data = await res.json();
     return data?.content?.[0]?.text?.trim() ?? null;
-  } catch {
+  } catch (err) {
+    console.error(`No written summary: ${err.message}`);
     return null;
   }
+}
+
+/* --------------------------------------------------------------- narrate -- */
+
+// `--narrate <facts.json>`: only the written summary, from the facts a previous
+// run wrote (see `facts` below), printed on stdout. The workflow runs this in a
+// job of its own, where no dependency code runs.
+const NARRATE = process.argv.indexOf('--narrate');
+
+async function narrateFromFacts() {
+  const facts = JSON.parse(readFileSync(process.argv[NARRATE + 1], 'utf8'));
+  const summary = await narrate(facts.applied, facts.held, new Map(Object.entries(facts.vulnerable)));
+  if (summary) process.stdout.write(`${summary}\n`);
 }
 
 /* ------------------------------------------------------------------ main -- */
@@ -302,56 +358,70 @@ const log = m => {
   console.log(m);
 };
 
-if (!existsSync(`${CWD}/package.json`)) {
-  writeFileSync(`${CWD}/flowky-bot-report.md`, 'No `package.json` here, so there is nothing to update.\n');
-  emit('has_changes', 'false');
-  console.log('No package.json — nothing to do.');
-  process.exit(0);
+async function update() {
+  if (!existsSync(`${CWD}/package.json`)) {
+    writeFileSync(`${CWD}/flowky-bot-report.md`, 'No `package.json` here, so there is nothing to update.\n');
+    emit('has_changes', 'false');
+    console.log('No package.json — nothing to do.');
+    return;
+  }
+
+  const all = outdated();
+  const vulnerable = advisories();
+
+  if (all.length === 0) {
+    writeFileSync(`${CWD}/flowky-bot-report.md`, 'Everything is on its latest version. Nothing to do.\n');
+    emit('has_changes', 'false');
+    console.log('Nothing outdated.');
+    return;
+  }
+
+  // Security fixes are taken whatever the version jump: a held-back major with a
+  // live advisory is a worse outcome than a breaking change you were told about.
+  const candidates = all.filter(u => u.level !== 'major' || ALLOW_MAJOR || vulnerable.has(u.name));
+  const deferred = all.filter(u => !candidates.includes(u));
+
+  console.log(`${all.length} outdated, ${candidates.length} candidate(s), ${vulnerable.size} with advisories.`);
+
+  if (DRY_RUN) {
+    writeFileSync(`${CWD}/flowky-bot-report.md`, render(candidates, deferred, [], vulnerable, null, true));
+    emit('has_changes', 'false');
+    return;
+  }
+
+  const { keep, culprits, preexisting } = isolate(candidates, log);
+  const held = [...culprits, ...deferred];
+
+  if (preexisting) {
+    log('Verification fails on the unmodified tree too. Not opening a pull request — fix the build first.');
+  }
+
+  // With an API key in this process (a run by hand), the summary is written here.
+  // The workflow gives this job no credential: it runs the updated dependencies'
+  // code, so it summarises afterwards with `--narrate`, from these facts.
+  const summary = process.env.ANTHROPIC_API_KEY ? await narrate(keep, held, vulnerable) : null;
+  writeFileSync(`${CWD}/flowky-bot-report.md`, render(keep, deferred, culprits, vulnerable, summary, false, preexisting));
+
+  const pick = ({ name, current, latest, level, failed }) => ({ name, current, latest, level, failed });
+  emit(
+    'facts',
+    summary || keep.length + held.length === 0
+      ? ''
+      : JSON.stringify({ applied: keep.map(pick), held: held.map(pick), vulnerable: Object.fromEntries(vulnerable) })
+  );
+  emit('has_changes', String(keep.length > 0 && !preexisting));
+  emit('applied_count', String(keep.length));
+  emit('held_count', String(held.length));
+  emit(
+    'title',
+    keep.length === 0
+      ? 'FlowKy Bot: no dependency updates could be verified'
+      : `FlowKy Bot: ${keep.length} verified dependency update${keep.length === 1 ? '' : 's'}` +
+          (held.length ? `, ${held.length} held back` : '')
+  );
 }
 
-const all = outdated();
-const vulnerable = advisories();
-
-if (all.length === 0) {
-  writeFileSync(`${CWD}/flowky-bot-report.md`, 'Everything is on its latest version. Nothing to do.\n');
-  emit('has_changes', 'false');
-  console.log('Nothing outdated.');
-  process.exit(0);
-}
-
-// Security fixes are taken whatever the version jump: a held-back major with a
-// live advisory is a worse outcome than a breaking change you were told about.
-const candidates = all.filter(u => u.level !== 'major' || ALLOW_MAJOR || vulnerable.has(u.name));
-const deferred = all.filter(u => !candidates.includes(u));
-
-console.log(`${all.length} outdated, ${candidates.length} candidate(s), ${vulnerable.size} with advisories.`);
-
-if (DRY_RUN) {
-  writeFileSync(`${CWD}/flowky-bot-report.md`, render(candidates, deferred, [], vulnerable, null, true));
-  emit('has_changes', 'false');
-  process.exit(0);
-}
-
-const { keep, culprits, preexisting } = isolate(candidates, log);
-const held = [...culprits, ...deferred];
-
-if (preexisting) {
-  log('Verification fails on the unmodified tree too. Not opening a pull request — fix the build first.');
-}
-
-const summary = await narrate(keep, held, vulnerable);
-writeFileSync(`${CWD}/flowky-bot-report.md`, render(keep, deferred, culprits, vulnerable, summary, false, preexisting));
-
-emit('has_changes', String(keep.length > 0 && !preexisting));
-emit('applied_count', String(keep.length));
-emit('held_count', String(held.length));
-emit(
-  'title',
-  keep.length === 0
-    ? 'FlowKy Bot: no dependency updates could be verified'
-    : `FlowKy Bot: ${keep.length} verified dependency update${keep.length === 1 ? '' : 's'}` +
-        (held.length ? `, ${held.length} held back` : '')
-);
+await (NARRATE === -1 ? update() : narrateFromFacts());
 
 function emit(name, value) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
