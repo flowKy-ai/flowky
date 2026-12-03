@@ -27,9 +27,26 @@ on:
       working_directory:
         type: string
         default: '.'
+      # Optional, the keyless way to the written summary: workload identity
+      # federation. A rule in the Claude Console trusts GitHub's identity tokens
+      # of the calling repository and workflow; the caller grants
+      # `id-token: write`. IDs, not secrets.
+      anthropic_federation_rule_id:
+        type: string
+        default: ''
+      anthropic_organization_id:
+        type: string
+        default: ''
+      anthropic_service_account_id:
+        type: string
+        default: ''
+      anthropic_audience:
+        type: string
+        default: 'https://api.anthropic.com'
     secrets:
-      # Optional. Without it the report is still complete — the written summary
-      # is an addition to the facts, never a substitute for them.
+      # Optional, the other way to the written summary. Without either the
+      # report is still complete — the summary is an addition to the facts,
+      # never a substitute for them.
       ANTHROPIC_API_KEY:
         required: false
       # Optional but recommended. A pull request opened with GITHUB_TOKEN does
@@ -55,6 +72,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    outputs:
+      has_changes: ${{ steps.bot.outputs.has_changes }}
+      facts: ${{ steps.bot.outputs.facts }}
 
     steps:
       - uses: actions/checkout@v4
@@ -63,18 +83,15 @@ jobs:
 
       # A reusable workflow's `run:` steps execute against the CALLER's
       # checkout, not the repository the workflow is defined in — so the script
-      # is not on disk when another repo calls this. Fetch it explicitly.
-      - name: Resolve the ref this workflow was called at
-        id: botref
-        run: echo "value=${GITHUB_WORKFLOW_REF##*@}" >> "$GITHUB_OUTPUT"
-
+      # is not on disk when another repo calls this. Fetch it explicitly, at the
+      # commit of this workflow file (`job_workflow_sha`; `GITHUB_WORKFLOW_REF`
+      # names the caller's workflow, not this one), so the script and the
+      # workflow can never drift apart.
       - name: Fetch FlowKy Bot
         uses: actions/checkout@v4
         with:
           repository: flowKy-ai/flowky
-          # Pinned to the ref of the workflow being run, so the script and the
-          # workflow can never drift apart.
-          ref: ${{ steps.botref.outputs.value }}
+          ref: ${{ github.job_workflow_sha || github.sha }}
           path: .flowky-bot
           persist-credentials: false
 
@@ -95,11 +112,12 @@ jobs:
           fi
           npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 
+      # No Claude credential here: this job runs the updated dependencies' own
+      # code. The `summary` job below writes the summary.
       - name: Run FlowKy Bot
         id: bot
         working-directory: ${{ inputs.working_directory || '.' }}
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           FLOWKY_ALLOW_MAJOR: ${{ inputs.allow_major || github.event.inputs.allow_major || 'false' }}
         run: node "$GITHUB_WORKSPACE/.flowky-bot/.github/scripts/flowky-bot.mjs"
 
@@ -169,3 +187,62 @@ jobs:
         if: steps.bot.outputs.has_changes != 'true'
         working-directory: ${{ inputs.working_directory || '.' }}
         run: cat flowky-bot-report.md >> "$GITHUB_STEP_SUMMARY"
+
+  # The written summary, in a job of its own: it holds the Claude credential (an
+  # API key, or the `id-token: write` that federation needs) and runs no code
+  # but the bot's — never a dependency's.
+  summary:
+    name: Write the summary
+    needs: update
+    if: needs.update.outputs.facts != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+
+    steps:
+      - name: Fetch FlowKy Bot
+        uses: actions/checkout@v4
+        with:
+          repository: flowKy-ai/flowky
+          ref: ${{ github.job_workflow_sha || github.sha }}
+          path: .flowky-bot
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version || '22' }}
+
+      - name: Ask Claude
+        env:
+          FACTS: ${{ needs.update.outputs.facts }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.anthropic_federation_rule_id }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.anthropic_organization_id }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.anthropic_service_account_id }}
+          ANTHROPIC_AUDIENCE: ${{ inputs.anthropic_audience }}
+        run: |
+          printf '%s' "$FACTS" > "$RUNNER_TEMP/facts.json"
+          node .flowky-bot/.github/scripts/flowky-bot.mjs --narrate "$RUNNER_TEMP/facts.json" > "$RUNNER_TEMP/summary.md"
+
+      - name: Put it on top of the report
+        env:
+          GH_TOKEN: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_CHANGES: ${{ needs.update.outputs.has_changes }}
+        run: |
+          set -euo pipefail
+          SUMMARY="$RUNNER_TEMP/summary.md"
+          if [ ! -s "$SUMMARY" ]; then
+            echo "No written summary (no Claude credential, or Claude did not answer)."
+            exit 0
+          fi
+          if [ "$HAS_CHANGES" != "true" ]; then
+            cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          BODY="$RUNNER_TEMP/body.md"
+          { cat "$SUMMARY"; echo; gh pr view flowky-bot/dependencies --repo "$GITHUB_REPOSITORY" --json body -q .body; } > "$BODY"
+          gh pr edit flowky-bot/dependencies --repo "$GITHUB_REPOSITORY" --body-file "$BODY"

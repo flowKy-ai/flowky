@@ -120,9 +120,12 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      id-token: write  # for the keyless summary below; the job that runs dependency code never gets it
 ```
 
-Optional secrets: `ANTHROPIC_API_KEY` adds a written risk summary; `FLOWKY_BOT_TOKEN` (a fine-grained PAT with contents and pull-requests write) makes CI actually run on the bot's branch, which a pull request opened with `GITHUB_TOKEN` will not do.
+A written risk summary is optional, from a job of its own that runs no dependency code. Keyless: a [workload identity federation](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation) rule that trusts this repository's GitHub identity tokens, passed as the inputs `anthropic_federation_rule_id`, `anthropic_organization_id`, `anthropic_service_account_id` and `anthropic_audience`. Or the secret `ANTHROPIC_API_KEY`.
+
+Optional secret: `FLOWKY_BOT_TOKEN` (a fine-grained PAT with contents and pull-requests write) makes CI actually run on the bot's branch, which a pull request opened with `GITHUB_TOKEN` will not do.
 
 ## Repositories
 
