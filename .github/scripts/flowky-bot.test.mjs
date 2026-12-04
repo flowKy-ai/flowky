@@ -1,7 +1,7 @@
 // node --test .github/scripts/flowky-bot.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { alignNodeTypes, indirectCandidates, isolate, rewrite } from './flowky-bot.mjs';
+import { alignNodeTypes, indirectCandidates, isolate, nodeLine, rewrite } from './flowky-bot.mjs';
 
 const PNPM = ['pnpm', 'overrides'];
 
@@ -136,4 +136,13 @@ test('@types/node stays on the release line the project runs on', () => {
   assert.deepEqual(alignNodeTypes([types('24.1.0', '24.2.0')], 24, () => assert.fail('no lookup')), [
     types('24.1.0', '24.2.0')
   ]);
+});
+
+test('the Node line is the oldest engines.node admits, else the running one', () => {
+  assert.equal(nodeLine('>=18.0.0', '22.11.0'), 18);
+  assert.equal(nodeLine('^20.9.0 || >=22', '24.1.0'), 20);
+  assert.equal(nodeLine('20.x', '24.1.0'), 20);
+  assert.equal(nodeLine('>= 18 <23', '22.1.0'), 18);
+  assert.equal(nodeLine(undefined, '24.1.0'), 24);
+  assert.equal(nodeLine('*', '22.1.0'), 22);
 });
