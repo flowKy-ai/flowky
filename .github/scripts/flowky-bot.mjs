@@ -15,9 +15,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
 import { relative, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const CWD = process.cwd();
 const DRY_RUN = process.argv.includes('--dry-run');
@@ -277,33 +277,124 @@ function reset() {
   refreshed = [];
 }
 
-/** Escapes a string for use inside a RegExp. */
-const literal = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+/**
+ * The direct members of the JSON object whose `{` is at `text[open]`, with the
+ * offsets of each value: `{ key, kind, start, end }`, `kind` being 'string' or
+ * 'object' (anything else is 'other'), `start`/`end` spanning the value as
+ * written, quotes and braces included. A scanner rather than a regular
+ * expression, so a nested object or a `}` inside a string cannot cut a section
+ * short.
+ */
+function members(text, open) {
+  const out = [];
+  let depth = 0;
+  let key = null;
+  let afterColon = false;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      if (depth === 1) {
+        if (afterColon) {
+          out.push({ key, kind: 'string', start: i, end: j + 1 });
+          afterColon = false;
+        } else key = JSON.parse(text.slice(i, j + 1));
+      }
+      i = j;
+    } else if (c === '{' || c === '[') {
+      if (depth === 1 && afterColon) {
+        out.push({ key, kind: c === '{' ? 'object' : 'other', start: i, end: -1 });
+        afterColon = false;
+      }
+      depth++;
+    } else if (c === '}' || c === ']') {
+      depth--;
+      if (depth === 1) {
+        const last = out.at(-1);
+        if (last && last.end === -1) last.end = i + 1;
+      }
+      if (depth === 0) return out;
+    } else if (c === ':' && depth === 1) afterColon = true;
+    else if (depth === 1 && afterColon && /[^\s,]/.test(c)) {
+      // A number, a boolean or null: skip its token.
+      let j = i;
+      while (j < text.length && /[^\s,}\]]/.test(text[j])) j++;
+      out.push({ key, kind: 'other', start: i, end: j });
+      afterColon = false;
+      i = j - 1;
+    }
+  }
+  throw new Error('Unterminated JSON object');
+}
+
+/** The string members of the object at `path` in `text` (a whole JSON document), or []. */
+function section(text, path) {
+  let open = text.indexOf('{');
+  for (const key of path) {
+    const member = members(text, open).find(m => m.key === key && m.kind === 'object');
+    if (!member) return [];
+    open = member.start;
+  }
+  return members(text, open).filter(m => m.kind === 'string');
+}
+
+/** a < b, comparing x.y.z with missing parts as 0. */
+function lower(a, b) {
+  const x = String(a).split('.').map(Number);
+  const y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0);
+  }
+  return false;
+}
+
+/** A dependency declared with a plain version: an exact pin, or a `~`/`^` range. */
+const PLAIN = /^([~^]?)\d+\.\d+\.\d+$/;
+
+/**
+ * An override value the update can raise: a plain version, or a floor (`>=x.y.z`,
+ * optionally capped by `<bound`). A floor stays a floor; it is raised so the
+ * lockfile resolves the new release instead of keeping the old one, which still
+ * satisfies it. A cap the new release does not satisfy is not crossed.
+ */
+const OVERRIDE = /^([~^]|>=)?\d+\.\d+\.\d+(\s+<\s*(\d+(?:\.\d+){0,2}))?$/;
+
+/** Where the package manager reads the project's overrides, in the root manifest. */
+const OVERRIDES = PM === 'pnpm' ? ['pnpm', 'overrides'] : ['overrides'];
 
 /**
  * Rewrites, in one manifest's text, each package of `set` to its latest
- * release, in every dependency section that declares it with a plain version:
- * an exact pin stays exact, a `~` or `^` range keeps its prefix. Anything else
- * (`workspace:`, `latest`, a compound range) is left as written. Edits the text
- * rather than re-serialising the JSON, so nothing else in the file moves.
+ * release:
+ * - in every dependency section that declares it with a plain version: an exact
+ *   pin stays exact, a `~` or `^` range keeps its prefix;
+ * - with `overrides` (the path of the root manifest's overrides object), where
+ *   the key is the bare package name and the value matches OVERRIDE — otherwise
+ *   the override keeps resolving the old release whatever the dependency asks for.
+ * Anything else (`workspace:`, `latest`, a compound range, an override scoped to
+ * a parent or a version selector) is left as written. Edits the text rather than
+ * re-serialising the JSON, so nothing else in the file moves.
  */
-function rewrite(text, set) {
-  let out = text;
-  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
-    // A dependency section is a flat map of strings: its first `}` closes it.
-    const open = new RegExp(`"${section}"\\s*:\\s*\\{`).exec(out);
-    if (!open) continue;
-    const start = open.index + open[0].length;
-    const end = out.indexOf('}', start);
-    let body = out.slice(start, end);
-    for (const u of set) {
+export function rewrite(text, set, { overrides } = {}) {
+  const edits = [];
+  const sections = [['dependencies'], ['devDependencies'], ['optionalDependencies']];
+  for (const path of [...sections, ...(overrides ? [overrides] : [])]) {
+    const pattern = path === overrides ? OVERRIDE : PLAIN;
+    for (const m of section(text, path)) {
+      const u = set.find(c => c.name === m.key);
+      if (!u) continue;
+      const value = JSON.parse(text.slice(m.start, m.end));
+      const match = pattern.exec(value);
+      if (!match) continue;
       const latest = assertSafeVersion(u.name, u.latest);
-      body = body.replace(
-        new RegExp(`("${literal(u.name)}"\\s*:\\s*")([~^]?)\\d+\\.\\d+\\.\\d+(")`),
-        (_, head, prefix, tail) => `${head}${prefix}${latest}${tail}`
-      );
+      if (match[3] && !lower(latest, match[3])) continue;
+      edits.push({ ...m, value: `"${match[1] ?? ''}${latest}${match[2] ?? ''}"` });
     }
-    out = out.slice(0, start) + body + out.slice(end);
+  }
+  // Right to left, so each edit leaves the offsets of the ones before it valid.
+  let out = text;
+  for (const e of edits.sort((a, b) => b.start - a.start)) {
+    out = out.slice(0, e.start) + e.value + out.slice(e.end);
   }
   return out;
 }
@@ -322,7 +413,7 @@ function install(set) {
   }
   for (const file of manifests()) {
     const text = readFileSync(`${CWD}/${file}`, 'utf8');
-    const next = rewrite(text, set);
+    const next = rewrite(text, set, file === 'package.json' ? { overrides: OVERRIDES } : {});
     if (next !== text) writeFileSync(`${CWD}/${file}`, next);
   }
   run(PM, PM === 'pnpm' ? ['install', '--no-frozen-lockfile'] : ['install', '--no-audit', '--no-fund']);
@@ -330,8 +421,8 @@ function install(set) {
 
 /**
  * The updates of `set` the lockfile does not resolve once the manifests ask for
- * them: an override pins the package, or no manifest declares it with a plain
- * version the rewrite could change. Measured, not assumed — the report must not
+ * them: an override the rewrite cannot raise pins the package, or no manifest
+ * declares it with a version the rewrite could change. Measured, not assumed — the report must not
  * call an update applied when the tree still holds the old release.
  */
 function unresolved(set) {
@@ -626,7 +717,10 @@ async function update() {
   );
 }
 
-await (process.argv.includes('--install') ? installCurrent() : NARRATE === -1 ? update() : narrateFromFacts());
+// Run as a script; imported (by its tests), only the exports.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await (process.argv.includes('--install') ? installCurrent() : NARRATE === -1 ? update() : narrateFromFacts());
+}
 
 function emit(name, value) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
@@ -702,8 +796,10 @@ function render(
     L.push('|---|---|---|---|');
     for (const u of pinned) L.push(`| \`${u.name}\` | ${u.current} | ${u.latest} | ${u.resolved} |`);
     L.push('');
-    L.push('Asked for in the manifests, these still resolve to the old version: an override');
-    L.push('pins them, or no manifest declares them with a plain version. Change that to take them.');
+    L.push('Asked for in the manifests, these still resolve to the old version: a manifest declares');
+    L.push('them with a range the bot does not rewrite (`latest`, a prerelease, a compound range),');
+    L.push('or an override scoped to a parent or a version selector, or capped below the new release,');
+    L.push('pins them. Change that to take them.');
     L.push('');
   }
 

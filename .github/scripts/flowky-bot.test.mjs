@@ -1,0 +1,89 @@
+// node --test .github/scripts/
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { rewrite } from './flowky-bot.mjs';
+
+const PNPM = ['pnpm', 'overrides'];
+
+const doc = `{
+  "name": "x",
+  "dependencies": { "react": "19.0.0", "a": "^1.0.0", "b": "workspace:*", "w": "^1.0.0" },
+  "devDependencies": {
+    "postcss": "^8.4.49",
+    "turbo": "^2.8.1",
+    "pre": "5.0.0-beta.1"
+  },
+  "scripts": { "a": "echo \\"}\\"" },
+  "pnpm": {
+    "overrides": {
+      "react": "19.0.0",
+      "postcss": ">=8.5.23",
+      "next": ">=15.5.28 <16",
+      "turbo": ">=2.9.14",
+      "ws@8": "^8.21.0",
+      "a>w": "1.0.0"
+    }
+  }
+}
+`;
+
+const set = [
+  { name: 'react', latest: '19.2.1' },
+  { name: 'postcss', latest: '8.5.40' },
+  { name: 'next', latest: '16.1.0' },
+  { name: 'turbo', latest: '2.10.0' },
+  { name: 'a', latest: '1.4.0' },
+  { name: 'ws', latest: '8.30.0' },
+  { name: 'w', latest: '1.9.0' },
+  { name: 'pre', latest: '5.0.0' },
+];
+
+/** The text with every version string blanked: what must not move. */
+const shape = text => text.replace(/"[^"]*\d+\.\d+\.\d+[^"]*"/g, 'V');
+
+test('dependencies keep their form; only versions move', () => {
+  const out = rewrite(doc, set);
+  const j = JSON.parse(out);
+  assert.equal(j.dependencies.react, '19.2.1');
+  assert.equal(j.dependencies.a, '^1.4.0');
+  assert.equal(j.dependencies.b, 'workspace:*');
+  assert.equal(j.devDependencies.postcss, '^8.5.40');
+  assert.equal(j.devDependencies.pre, '5.0.0-beta.1');
+  assert.equal(j.scripts.a, 'echo "}"');
+  assert.equal(shape(out), shape(doc));
+});
+
+test('without an overrides path, overrides are left alone', () => {
+  assert.equal(JSON.parse(rewrite(doc, set)).pnpm.overrides.react, '19.0.0');
+});
+
+test('overrides on the bare name are raised, their form kept', () => {
+  const out = rewrite(doc, set, { overrides: PNPM });
+  assert.deepEqual(JSON.parse(out).pnpm.overrides, {
+    react: '19.2.1',
+    postcss: '>=8.5.40',
+    next: '>=15.5.28 <16', // 16.1.0 is past the cap
+    turbo: '>=2.10.0',
+    'ws@8': '^8.21.0', // version selector
+    'a>w': '1.0.0', // scoped to a parent
+  });
+  assert.equal(shape(out), shape(doc));
+});
+
+test('a cap the release satisfies is kept', () => {
+  const out = rewrite(doc, [{ name: 'next', latest: '15.5.30' }], { overrides: PNPM });
+  assert.equal(JSON.parse(out).pnpm.overrides.next, '>=15.5.30 <16');
+});
+
+test('npm overrides: top level, nested objects and references untouched', () => {
+  const n = '{"dependencies":{"foo":"1.0.0"},"overrides":{"foo":{".":"1.0.0","bar":"2.0.0"},"baz":"$baz","qux":"~1.0.0"}}';
+  const out = rewrite(n, [{ name: 'foo', latest: '1.1.0' }, { name: 'qux', latest: '1.0.5' }], { overrides: ['overrides'] });
+  assert.deepEqual(JSON.parse(out), {
+    dependencies: { foo: '1.1.0' },
+    overrides: { foo: { '.': '1.0.0', bar: '2.0.0' }, baz: '$baz', qux: '~1.0.5' },
+  });
+});
+
+test('a registry value that is not a version is refused', () => {
+  assert.throws(() => rewrite(doc, [{ name: 'react', latest: '1.0.0 || evil' }]));
+});

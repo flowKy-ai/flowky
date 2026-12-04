@@ -21,9 +21,10 @@ on:
       allow_major:
         type: boolean
         default: false
+      # Empty: the project's own (.nvmrc or .node-version), else the current LTS.
       node_version:
         type: string
-        default: '22'
+        default: ''
       working_directory:
         type: string
         default: '.'
@@ -82,7 +83,7 @@ jobs:
       facts: ${{ steps.bot.outputs.facts }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           token: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
 
@@ -93,16 +94,35 @@ jobs:
       # `GITHUB_WORKFLOW_REF` name the caller's commit and workflow, not this
       # one), so the script and the workflow can never drift apart.
       - name: Fetch FlowKy Bot
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: flowKy-ai/flowky
           ref: ${{ job.workflow_sha }}
           path: .flowky-bot
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      # The Node the project runs on, so the gate passes or fails here as it
+      # would in its own CI.
+      - name: Pick the Node version
+        id: node
+        env:
+          REQUESTED: ${{ inputs.node_version }}
+          DIR: ${{ inputs.working_directory || '.' }}
+        run: |
+          if [ -n "$REQUESTED" ]; then echo "version=$REQUESTED"
+          elif [ -f "$DIR/.nvmrc" ]; then echo "file=$DIR/.nvmrc"
+          elif [ -f "$DIR/.node-version" ]; then echo "file=$DIR/.node-version"
+          else echo "version=lts/*"
+          fi >> "$GITHUB_OUTPUT"
+
+      # No package-manager cache: this job installs code the bot has not yet
+      # verified and holds a token that can write; a cache it saved would be
+      # restored into the repository's other workflows.
+      - uses: actions/setup-node@v7
         with:
-          node-version: ${{ inputs.node_version || '22' }}
+          node-version: ${{ steps.node.outputs.version }}
+          node-version-file: ${{ steps.node.outputs.file }}
+          package-manager-cache: false
 
       # With the project's own package manager, read from its lockfile (npm or
       # pnpm). A repository with no manifest is a valid thing to point this at:
@@ -205,7 +225,7 @@ jobs:
 
     steps:
       - name: Fetch FlowKy Bot
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: flowKy-ai/flowky
           ref: ${{ job.workflow_sha }}
@@ -213,9 +233,11 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      # Runs only the bot's own script.
+      - uses: actions/setup-node@v7
         with:
-          node-version: ${{ inputs.node_version || '22' }}
+          node-version: lts/*
+          package-manager-cache: false
 
       - name: Ask Claude
         env:

@@ -20,11 +20,11 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
 
@@ -50,6 +50,9 @@ jobs:
             exit 1
           fi
 
+      - name: FlowKy Bot unit tests
+        run: node --test .github/scripts/flowky-bot.test.mjs
+
       - name: No secrets committed
         run: |
           # Cheap belt-and-braces alongside push protection. Catches the shapes
@@ -65,7 +68,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Relative links resolve
@@ -92,10 +95,10 @@ jobs:
       run:
         working-directory: plugins/flowky
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
       - name: Install the locked development tools
