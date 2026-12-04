@@ -1,7 +1,7 @@
-// node --test .github/scripts/
+// node --test .github/scripts/flowky-bot.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rewrite } from './flowky-bot.mjs';
+import { indirectCandidates, rewrite } from './flowky-bot.mjs';
 
 const PNPM = ['pnpm', 'overrides'];
 
@@ -86,4 +86,17 @@ test('npm overrides: top level, nested objects and references untouched', () => 
 
 test('a registry value that is not a version is refused', () => {
   assert.throws(() => rewrite(doc, [{ name: 'react', latest: '1.0.0 || evil' }]));
+});
+
+test('an advisory on an undeclared package becomes an indirect candidate', () => {
+  const audited = new Map([
+    ['react', { severity: 'high', current: '19.0.0', patched: '>=19.0.1' }],
+    ['cross-spawn', { severity: 'critical', current: '7.0.6', patched: '>=7.0.7' }],
+    ['@scope/ws', { severity: 'moderate', current: '8.1.0', patched: '>=8.2.0' }],
+    ['x; rm -rf /', { severity: 'high', current: '1.0.0', patched: '>=1.0.1' }]
+  ]);
+  assert.deepEqual(indirectCandidates(audited, new Set(['react'])), [
+    { name: 'cross-spawn', current: '7.0.6', latest: '>=7.0.7', level: 'indirect', indirect: true },
+    { name: '@scope/ws', current: '8.1.0', latest: '>=8.2.0', level: 'indirect', indirect: true }
+  ]);
 });

@@ -185,20 +185,61 @@ function outdated() {
 const SEVERITY = ['low', 'moderate', 'high', 'critical'];
 
 /**
- * Package names with a known advisory, by highest severity. npm reports
- * `vulnerabilities` keyed by package; pnpm reports `advisories`, several of
- * which can name the same package.
+ * Packages with a known advisory: name → { severity (the highest), current
+ * (the vulnerable versions installed, or npm's vulnerable range), patched }.
+ * npm reports `vulnerabilities` keyed by package; pnpm reports `advisories`,
+ * several of which can name the same package.
  */
-function advisories() {
+function audit() {
   const raw = json(run(PM, ['audit', '--json'], { allowFail: true }), {});
   const found = new Map();
-  const add = (name, severity) => {
-    if (SEVERITY.indexOf(severity) > SEVERITY.indexOf(found.get(name) ?? '')) found.set(name, severity);
+  const add = (name, severity, current, patched) => {
+    if (!name) return;
+    const a = found.get(name) ?? { severity: '', current: new Set(), patched: new Set() };
+    if (SEVERITY.indexOf(severity) > SEVERITY.indexOf(a.severity)) a.severity = severity;
+    for (const v of current) if (v) a.current.add(v);
+    if (patched) a.patched.add(patched);
+    found.set(name, a);
   };
 
-  for (const [name, v] of Object.entries(raw.vulnerabilities ?? {})) add(name, v?.severity);
-  for (const v of Object.values(raw.advisories ?? {})) add(v?.module_name, v?.severity);
-  return found;
+  for (const [name, v] of Object.entries(raw.vulnerabilities ?? {})) add(name, v?.severity, [v?.range], null);
+  for (const v of Object.values(raw.advisories ?? {})) {
+    add(v?.module_name, v?.severity, (v?.findings ?? []).map(f => f?.version), v?.patched_versions);
+  }
+  return new Map(
+    [...found].map(([name, a]) => [
+      name,
+      { severity: a.severity, current: [...a.current].join(', ') || '?', patched: [...a.patched].join(' and ') || 'a patched release' }
+    ])
+  );
+}
+
+/** A package name as the registry allows it: nothing a shell would read. */
+const SAFE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+
+/** Every package a manifest of the project declares, in any dependency section. */
+function declared() {
+  const names = new Set();
+  for (const file of manifests()) {
+    const m = json(readFileSync(`${CWD}/${file}`, 'utf8'), {});
+    for (const s of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+      for (const name of Object.keys(m[s] ?? {})) names.add(name);
+    }
+  }
+  return names;
+}
+
+/**
+ * The vulnerable packages no manifest declares — reached through another
+ * dependency, so no manifest rewrite updates them. Each becomes a candidate of
+ * its own: re-resolved to the newest release its dependents' ranges allow, and
+ * verified like any update.
+ */
+export function indirectCandidates(audited, direct = declared()) {
+  return [...audited]
+    .filter(([name]) => !direct.has(name))
+    .filter(([name]) => SAFE_NAME.test(name) || (log(`  skipped advisory on \`${JSON.stringify(name)}\`: not a package name`), false))
+    .map(([name, a]) => ({ name, current: a.current, latest: a.patched, level: 'indirect', indirect: true }));
 }
 
 /* ----------------------------------------------------------------- verify -- */
@@ -413,10 +454,27 @@ function install(set) {
   }
   for (const file of manifests()) {
     const text = readFileSync(`${CWD}/${file}`, 'utf8');
-    const next = rewrite(text, set, file === 'package.json' ? { overrides: OVERRIDES } : {});
+    const next = rewrite(
+      text,
+      set.filter(u => !u.indirect),
+      file === 'package.json' ? { overrides: OVERRIDES } : {}
+    );
     if (next !== text) writeFileSync(`${CWD}/${file}`, next);
   }
   run(PM, PM === 'pnpm' ? ['install', '--no-frozen-lockfile'] : ['install', '--no-audit', '--no-fund']);
+
+  // Indirect dependencies: re-resolved where they sit, within their dependents'
+  // ranges. Registry metadata is fetched fresh: a project's `prefer-offline`
+  // would otherwise answer from a cache older than the fix.
+  const indirect = set.filter(u => u.indirect).map(u => u.name);
+  if (indirect.length) {
+    run(
+      PM,
+      PM === 'pnpm'
+        ? ['update', '--recursive', '--depth', 'Infinity', '--prefer-offline=false', ...indirect]
+        : ['update', '--prefer-online', '--no-audit', '--no-fund', ...indirect]
+    );
+  }
 }
 
 /**
@@ -427,7 +485,12 @@ function install(set) {
  */
 function unresolved(set) {
   const now = new Map(outdated().map(u => [u.name, u.current]));
-  return set.filter(u => now.has(u.name) && now.get(u.name) !== u.latest).map(u => ({ ...u, resolved: now.get(u.name) }));
+  // An indirect one is resolved when its advisory is gone.
+  const still = set.some(u => u.indirect) ? audit() : new Map();
+  return set.flatMap(u => {
+    if (u.indirect) return still.has(u.name) ? [{ ...u, resolved: still.get(u.name).current }] : [];
+    return now.has(u.name) && now.get(u.name) !== u.latest ? [{ ...u, resolved: now.get(u.name) }] : [];
+  });
 }
 
 /**
@@ -648,9 +711,11 @@ async function update() {
   }
 
   const all = outdated();
-  const vulnerable = advisories();
+  const audited = audit();
+  const vulnerable = new Map([...audited].map(([name, a]) => [name, a.severity]));
+  const indirect = indirectCandidates(audited);
 
-  if (all.length === 0) {
+  if (all.length === 0 && indirect.length === 0) {
     writeFileSync(`${CWD}/flowky-bot-report.md`, 'Everything is on its latest version. Nothing to do.\n');
     emit('has_changes', 'false');
     console.log('Nothing outdated.');
@@ -659,10 +724,13 @@ async function update() {
 
   // Security fixes are taken whatever the version jump: a held-back major with a
   // live advisory is a worse outcome than a breaking change you were told about.
-  const candidates = all.filter(u => u.level !== 'major' || ALLOW_MAJOR || vulnerable.has(u.name));
-  const deferred = all.filter(u => !candidates.includes(u));
+  const direct = all.filter(u => u.level !== 'major' || ALLOW_MAJOR || vulnerable.has(u.name));
+  const deferred = all.filter(u => !direct.includes(u));
+  const candidates = [...direct, ...indirect];
 
-  console.log(`${all.length} outdated, ${candidates.length} candidate(s), ${vulnerable.size} with advisories.`);
+  console.log(
+    `${all.length} outdated, ${candidates.length} candidate(s) (${indirect.length} indirect), ${vulnerable.size} with advisories.`
+  );
 
   if (DRY_RUN) {
     writeFileSync(`${CWD}/flowky-bot-report.md`, render(candidates, deferred, [], vulnerable, null, true));
@@ -790,11 +858,25 @@ function render(
     L.push('## Nothing applied', '', tried ? 'No update passed verification.' : 'No update to try: every one is breaking.', '');
   }
 
-  if (pinned.length) {
+  const stillVulnerable = pinned.filter(u => u.indirect);
+  if (stillVulnerable.length) {
+    L.push('## Still vulnerable — indirect dependencies', '');
+    L.push('| Package | Installed | Patched in | Advisory |');
+    L.push('|---|---|---|---|');
+    for (const u of stillVulnerable) L.push(`| \`${u.name}\` | ${u.resolved} | ${u.latest} | **${vuln.get(u.name) ?? '?'}** |`);
+    L.push('');
+    L.push('Re-resolved within the ranges their dependents allow, these still install a vulnerable');
+    L.push('release: no patched one is in range, or the package is installed as a peer. An override');
+    L.push('to the patched release takes them.');
+    L.push('');
+  }
+
+  const held = pinned.filter(u => !u.indirect);
+  if (held.length) {
     L.push('## Held back — the lockfile keeps the old version', '');
     L.push('| Package | From | To | Still resolves |');
     L.push('|---|---|---|---|');
-    for (const u of pinned) L.push(`| \`${u.name}\` | ${u.current} | ${u.latest} | ${u.resolved} |`);
+    for (const u of held) L.push(`| \`${u.name}\` | ${u.current} | ${u.latest} | ${u.resolved} |`);
     L.push('');
     L.push('Asked for in the manifests, these still resolve to the old version: a manifest declares');
     L.push('them with a range the bot does not rewrite (`latest`, a prerelease, a compound range),');

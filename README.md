@@ -109,7 +109,7 @@ A dependency pull request that says "tests failing" has moved the work to you, n
 → Held back:             ms     2.0.0 → 2.1.3  (breaks `test`)
 ```
 
-It applies the updates, runs your own `verify` script — or, without one, your `build`, `test`, `lint` and `typecheck` scripts — and when something breaks it binary-searches for the culprit, drops it and ships the rest. Isolation costs O(k log n) runs for k culprits rather than testing every update on its own. Majors are held back unless one carries a live advisory — an unpatched vulnerability is worse than a breaking change you were warned about.
+It applies the updates, runs your own `verify` script — or, without one, your `build`, `test`, `lint` and `typecheck` scripts — and when something breaks it binary-searches for the culprit, drops it and ships the rest. Isolation costs O(k log n) runs for k culprits rather than testing every update on its own. Majors are held back unless one carries a live advisory — an unpatched vulnerability is worse than a breaking change you were warned about. A vulnerable package that no manifest declares, reached through another dependency, is re-resolved to the newest release its dependents allow and verified the same way; if the audit still lists it — no patched release in range, or installed as a peer — the report names it and the release that fixes it, for an override to take.
 
 Give it a `verify` script that runs what your CI runs, and "verified" means what CI means. Files derived from the lockfile, such as a third-party notices file, are rewritten by a `deps:refresh` script when you have one, and committed with the lockfile. Each package keeps the range style it was declared with: an exact pin stays exact.
 
