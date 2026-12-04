@@ -445,12 +445,17 @@ export function rewrite(text, set, { overrides } = {}) {
  * manifests are rewritten (keeping each range's style; `npm install pkg@x`
  * would turn an exact pin into a `^` range), then the lockfile is resolved
  * against them.
+ *
+ * Returns `{ ok: false, failed, output }` when the package manager refuses the
+ * set — a peer range a major release leaves, say. That is the set failing, the
+ * same as a gate step failing, so the search can isolate the update behind it.
+ * Restoring the locked tree (an empty set) has no such answer: it throws.
  */
 function install(set) {
   reset();
   if (set.length === 0) {
     installLocked();
-    return;
+    return { ok: true };
   }
   for (const file of manifests()) {
     const text = readFileSync(`${CWD}/${file}`, 'utf8');
@@ -461,20 +466,28 @@ function install(set) {
     );
     if (next !== text) writeFileSync(`${CWD}/${file}`, next);
   }
-  run(PM, PM === 'pnpm' ? ['install', '--no-frozen-lockfile'] : ['install', '--no-audit', '--no-fund']);
+  try {
+    run(PM, PM === 'pnpm' ? ['install', '--no-frozen-lockfile'] : ['install', '--no-audit', '--no-fund']);
 
-  // Indirect dependencies: re-resolved where they sit, within their dependents'
-  // ranges. Registry metadata is fetched fresh: a project's `prefer-offline`
-  // would otherwise answer from a cache older than the fix.
-  const indirect = set.filter(u => u.indirect).map(u => u.name);
-  if (indirect.length) {
-    run(
-      PM,
-      PM === 'pnpm'
-        ? ['update', '--recursive', '--depth', 'Infinity', '--prefer-offline=false', ...indirect]
-        : ['update', '--prefer-online', '--no-audit', '--no-fund', ...indirect]
-    );
+    // Indirect dependencies: re-resolved where they sit, within their dependents'
+    // ranges. Registry metadata is fetched fresh: a project's `prefer-offline`
+    // would otherwise answer from a cache older than the fix.
+    const indirect = set.filter(u => u.indirect).map(u => u.name);
+    if (indirect.length) {
+      run(
+        PM,
+        PM === 'pnpm'
+          ? ['update', '--recursive', '--depth', 'Infinity', '--prefer-offline=false', ...indirect]
+          : ['update', '--prefer-online', '--no-audit', '--no-fund', ...indirect]
+      );
+    }
+  } catch (err) {
+    // `run` throws without an exit status when the process could not start:
+    // that is the runner, not the set.
+    if (err.status === undefined || err.status === null) throw err;
+    return { ok: false, failed: `${PM} install`, output: `${err.stdout ?? ''}${err.stderr ?? ''}`.slice(-4000) };
   }
+  return { ok: true };
 }
 
 /**
@@ -493,14 +506,26 @@ function unresolved(set) {
   });
 }
 
+/** The working tree `isolate` installs into and verifies. */
+const TREE = { install, verify, unresolved };
+
 /**
- * Delta debugging. Isolates one culprit per pass with a binary search, drops it,
- * and retries the remainder — so several independent breakages still resolve.
+ * Delta debugging. Isolates one culprit per pass with a binary search over
+ * prefixes, drops it, and retries the remainder — so several independent
+ * breakages still resolve.
  *
  * Cost is O(k log n) verifications for k culprits, rather than the O(n) of
  * testing every update on its own.
+ *
+ * A set is green when it installs and then verifies. `ops` is the tree it works
+ * on, replaced in tests.
  */
-function isolate(candidates, log) {
+export function isolate(candidates, log, { install, verify, unresolved } = TREE) {
+  const attempt = set => {
+    const installed = install(set);
+    return installed.ok ? verify() : installed;
+  };
+
   // Establish the tree is green BEFORE touching anything.
   //
   // Without this the search is meaningless on an already-red suite: no subset
@@ -518,8 +543,10 @@ function isolate(candidates, log) {
 
   // Updates the lockfile does not take are not updates: drop them before the
   // search, which would otherwise test and report them as applied.
-  install(keep);
-  const pinned = unresolved(keep);
+  const installed = install(keep);
+  // A set that does not install has no resolution to measure: the search finds
+  // the update behind it.
+  const pinned = installed.ok ? unresolved(keep) : [];
   for (const u of pinned) log(`  held back \`${u.name}\` — still resolves ${u.resolved} once ${u.latest} is asked for`);
   keep = keep.filter(u => !pinned.some(p => p.name === u.name));
   if (keep.length === 0) {
@@ -528,40 +555,29 @@ function isolate(candidates, log) {
   }
 
   for (let pass = 0; pass < candidates.length; pass++) {
-    if (pass > 0 || pinned.length) install(keep);
-    const result = verify();
+    const result = pass > 0 || pinned.length ? attempt(keep) : installed.ok ? verify() : installed;
     if (result.ok) return { keep, culprits, pinned, result };
 
     log(`  verification failed on \`${result.failed}\` with ${keep.length} update(s) — isolating`);
 
-    // Find one package whose removal is necessary for the suite to pass.
-    let lo = keep.slice();
-    while (lo.length > 1) {
-      const half = lo.slice(0, Math.ceil(lo.length / 2));
-      const rest = keep.filter(u => !half.includes(u));
-      install(rest);
-      if (verify().ok) {
-        // Removing this half fixed it, so a culprit lives in it.
-        lo = half;
-      } else {
-        // Still broken without that half, so a culprit is in the other one.
-        const other = lo.slice(Math.ceil(lo.length / 2));
-        if (other.length === 0) break;
-        lo = other;
-      }
+    // The shortest failing prefix of `keep`: none of it is green (the
+    // baseline), all of it is red. Its last update turns a green tree red, so it
+    // breaks something whatever else fails — sound with several culprits, where
+    // "drop half and see" blames an innocent update once both halves hold one.
+    let green = 0;
+    let red = keep.length;
+    let failure = result;
+    while (red - green > 1) {
+      const mid = Math.floor((green + red) / 2);
+      const tried = attempt(keep.slice(0, mid));
+      if (tried.ok) green = mid;
+      else [red, failure] = [mid, tried];
     }
+    const culprit = keep[red - 1];
 
-    const culprit = lo[0];
-    if (!culprit) {
-      // Nothing isolable: the failure predates our changes. Say so rather than
-      // blaming a dependency at random.
-      install([]);
-      return { keep: [], culprits, pinned, result, preexisting: true };
-    }
-
-    culprits.push({ ...culprit, failed: result.failed });
+    culprits.push({ ...culprit, failed: failure.failed });
     keep = keep.filter(u => u !== culprit);
-    log(`  held back \`${culprit.name}\` — breaks \`${result.failed}\``);
+    log(`  held back \`${culprit.name}\` — breaks \`${failure.failed}\``);
 
     if (keep.length === 0) {
       install([]);

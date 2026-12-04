@@ -1,7 +1,7 @@
 // node --test .github/scripts/flowky-bot.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { indirectCandidates, rewrite } from './flowky-bot.mjs';
+import { indirectCandidates, isolate, rewrite } from './flowky-bot.mjs';
 
 const PNPM = ['pnpm', 'overrides'];
 
@@ -99,4 +99,22 @@ test('an advisory on an undeclared package becomes an indirect candidate', () =>
     { name: 'cross-spawn', current: '7.0.6', latest: '>=7.0.7', level: 'indirect', indirect: true },
     { name: '@scope/ws', current: '8.1.0', latest: '>=8.2.0', level: 'indirect', indirect: true }
   ]);
+});
+
+test('an update the package manager refuses is held back; the others are kept', () => {
+  // typescript 7 leaves a peer range: npm refuses the install. `b` installs and breaks the tests.
+  let tree = [];
+  const ops = {
+    install: set => {
+      tree = set.map(u => u.name);
+      return tree.includes('typescript') ? { ok: false, failed: 'npm install', output: 'ERESOLVE' } : { ok: true };
+    },
+    verify: () => (tree.includes('b') ? { ok: false, failed: 'test' } : { ok: true }),
+    unresolved: () => []
+  };
+  const candidates = ['a', 'typescript', 'b', 'c'].map(name => ({ name, latest: '2.0.0' }));
+  const out = isolate(candidates, () => {}, ops);
+  assert.deepEqual(out.keep.map(u => u.name), ['a', 'c']);
+  assert.deepEqual(out.culprits.map(u => [u.name, u.failed]), [['typescript', 'npm install'], ['b', 'test']]);
+  assert.equal(out.result.ok, true);
 });
