@@ -49,17 +49,29 @@ on:
       anthropic_audience:
         type: string
         default: 'https://api.anthropic.com'
+      # Optional, the recommended credential: a GitHub App of the organisation
+      # (repository permissions: contents and pull requests, read and write),
+      # installed on the calling repository. Each run takes an installation
+      # token that expires within the hour, so nothing has to be renewed. Its
+      # client ID here, its private key in the FLOWKY_BOT_APP_KEY secret.
+      app_client_id:
+        type: string
+        default: ''
     secrets:
       # Optional, the other way to the written summary. Without either the
       # report is still complete — the summary is an addition to the facts,
       # never a substitute for them.
       ANTHROPIC_API_KEY:
         required: false
-      # Optional but recommended. A pull request opened with GITHUB_TOKEN does
-      # not trigger `pull_request` workflows, so CI would never run on the bot's
-      # own branch. A fine-grained PAT avoids that, and avoids enabling the
-      # org-wide "Actions can create and approve pull requests" setting — which
-      # would also let any workflow approve its own changes.
+      # The App's private key (see `app_client_id`).
+      FLOWKY_BOT_APP_KEY:
+        required: false
+      # Without an App, a fine-grained PAT. A pull request opened with
+      # GITHUB_TOKEN does not trigger `pull_request` workflows, so CI would
+      # never run on the bot's own branch. The App or the PAT avoids that, and
+      # avoids enabling the org-wide "Actions can create and approve pull
+      # requests" setting — which would also let any workflow approve its own
+      # changes. A PAT expires; the App's token is made for each run.
       FLOWKY_BOT_TOKEN:
         required: false
 
@@ -84,9 +96,12 @@ jobs:
       pr: ${{ steps.pr.outputs.number }}
 
     steps:
+      # No credential left in .git/config: the gate below runs the updated
+      # dependencies' code. The token that pushes is handed to the one step
+      # that pushes.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
       # A reusable workflow's `run:` steps execute against the CALLER's
       # checkout, not the repository the workflow is defined in — so the script
@@ -143,24 +158,41 @@ jobs:
           FLOWKY_ALLOW_MAJOR: ${{ inputs.allow_major || github.event.inputs.allow_major || 'false' }}
         run: node "$GITHUB_WORKSPACE/.flowky-bot/.github/scripts/flowky-bot.mjs"
 
+      # Taken after the gate, which can outlast an installation token's hour.
+      - name: Take the App's token
+        id: app
+        if: steps.bot.outputs.has_changes == 'true' && inputs.app_client_id != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.FLOWKY_BOT_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The App's token when the caller names an App, else the PAT, else
+      # GITHUB_TOKEN.
       - name: Open or update the pull request
         id: pr
         if: steps.bot.outputs.has_changes == 'true'
         working-directory: ${{ inputs.working_directory || '.' }}
         env:
-          GH_TOKEN: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
           TITLE: ${{ steps.bot.outputs.title }}
           BASE: ${{ github.event.repository.default_branch }}
-          USING_PAT: ${{ secrets.FLOWKY_BOT_TOKEN != '' }}
+          OWN_TOKEN: ${{ steps.app.outputs.token != '' || secrets.FLOWKY_BOT_TOKEN != '' }}
         run: |
           set -euo pipefail
           BRANCH=flowky-bot/dependencies
 
-          if [ "$USING_PAT" != "true" ]; then
+          # Git authenticates with that token for this step's fetch and push.
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+
+          if [ "$OWN_TOKEN" != "true" ]; then
             {
               printf '\n> [!NOTE]\n'
               printf '> Opened with the default `GITHUB_TOKEN`, so CI will not start on its own.\n'
-              printf '> Close and reopen this pull request to trigger it, or set a `FLOWKY_BOT_TOKEN` secret.\n'
+              printf '> Close and reopen this pull request to trigger it, or give FlowKy Bot an App (`app_client_id`) or a `FLOWKY_BOT_TOKEN` secret.\n'
             } >> flowky-bot-report.md
           fi
 
@@ -260,9 +292,18 @@ jobs:
           printf '%s' "$FACTS" > "$RUNNER_TEMP/facts.json"
           node .flowky-bot/.github/scripts/flowky-bot.mjs --narrate "$RUNNER_TEMP/facts.json" > "$RUNNER_TEMP/summary.md"
 
+      - name: Take the App's token
+        id: app
+        if: needs.update.outputs.pr != '' && inputs.app_client_id != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.FLOWKY_BOT_APP_KEY }}
+          permission-pull-requests: write
+
       - name: Put it on top of the report
         env:
-          GH_TOKEN: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
           HAS_CHANGES: ${{ needs.update.outputs.has_changes }}
           PR: ${{ needs.update.outputs.pr }}
         run: |
