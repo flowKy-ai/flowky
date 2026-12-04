@@ -113,6 +113,8 @@ It applies the updates, runs your own `verify` script — or, without one, your 
 
 Give it a `verify` script that runs what your CI runs, and "verified" means what CI means. Files derived from the lockfile, such as a third-party notices file, are rewritten by a `deps:refresh` script when you have one, and committed with the lockfile. Each package keeps the range style it was declared with: an exact pin stays exact.
 
+npm or pnpm, read from your lockfile; with pnpm, every workspace project is updated together. An update the lockfile does not take — an override pins it — is reported as held back, not as applied. A long gate takes the `timeout_minutes` input (45 by default).
+
 Zero dependencies, because a tool that audits your supply chain should not enlarge it. [Read it](./.github/scripts/flowky-bot.mjs) — it is one file.
 
 ```yaml
