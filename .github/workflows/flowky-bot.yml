@@ -81,6 +81,7 @@ jobs:
     outputs:
       has_changes: ${{ steps.bot.outputs.has_changes }}
       facts: ${{ steps.bot.outputs.facts }}
+      pr: ${{ steps.pr.outputs.number }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -143,6 +144,7 @@ jobs:
         run: node "$GITHUB_WORKSPACE/.flowky-bot/.github/scripts/flowky-bot.mjs"
 
       - name: Open or update the pull request
+        id: pr
         if: steps.bot.outputs.has_changes == 'true'
         working-directory: ${{ inputs.working_directory || '.' }}
         env:
@@ -197,12 +199,19 @@ jobs:
 
           git push --force-with-lease origin "$BRANCH"
 
-          if gh pr view "$BRANCH" --json number >/dev/null 2>&1; then
-            gh pr edit "$BRANCH" --title "$TITLE" --body-file flowky-bot-report.md
+          # Only an open pull request is updated. `gh pr view <branch>` also
+          # finds a merged or closed one, so once a proposal was merged the next
+          # run rewrote that merged pull request and opened none.
+          number=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number -q '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$TITLE" --body-file flowky-bot-report.md
           else
-            gh pr create --base "$BASE" --head "$BRANCH" \
-              --title "$TITLE" --body-file flowky-bot-report.md
+            url=$(gh pr create --base "$BASE" --head "$BRANCH" \
+              --title "$TITLE" --body-file flowky-bot-report.md)
+            echo "$url"
+            number=${url##*/}
           fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
 
       - name: Summarise when nothing could be verified
         if: steps.bot.outputs.has_changes != 'true'
@@ -255,6 +264,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
           HAS_CHANGES: ${{ needs.update.outputs.has_changes }}
+          PR: ${{ needs.update.outputs.pr }}
         run: |
           set -euo pipefail
           SUMMARY="$RUNNER_TEMP/summary.md"
@@ -262,10 +272,10 @@ jobs:
             echo "No written summary (no Claude credential, or Claude did not answer)."
             exit 0
           fi
-          if [ "$HAS_CHANGES" != "true" ]; then
+          if [ "$HAS_CHANGES" != "true" ] || [ -z "$PR" ]; then
             cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           BODY="$RUNNER_TEMP/body.md"
-          { cat "$SUMMARY"; echo; gh pr view flowky-bot/dependencies --repo "$GITHUB_REPOSITORY" --json body -q .body; } > "$BODY"
-          gh pr edit flowky-bot/dependencies --repo "$GITHUB_REPOSITORY" --body-file "$BODY"
+          { cat "$SUMMARY"; echo; gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json body -q .body; } > "$BODY"
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$BODY"
