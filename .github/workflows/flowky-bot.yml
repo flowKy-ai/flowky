@@ -83,7 +83,7 @@ jobs:
       facts: ${{ steps.bot.outputs.facts }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ secrets.FLOWKY_BOT_TOKEN || secrets.GITHUB_TOKEN }}
 
@@ -94,7 +94,7 @@ jobs:
       # `GITHUB_WORKFLOW_REF` name the caller's commit and workflow, not this
       # one), so the script and the workflow can never drift apart.
       - name: Fetch FlowKy Bot
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: flowKy-ai/flowky
           ref: ${{ job.workflow_sha }}
@@ -118,7 +118,7 @@ jobs:
       # No package-manager cache: this job installs code the bot has not yet
       # verified and holds a token that can write; a cache it saved would be
       # restored into the repository's other workflows.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node.outputs.version }}
           node-version-file: ${{ steps.node.outputs.file }}
@@ -225,7 +225,7 @@ jobs:
 
     steps:
       - name: Fetch FlowKy Bot
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: flowKy-ai/flowky
           ref: ${{ job.workflow_sha }}
@@ -234,7 +234,7 @@ jobs:
           persist-credentials: false
 
       # Runs only the bot's own script.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           package-manager-cache: false
