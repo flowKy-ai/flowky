@@ -182,6 +182,30 @@ function outdated() {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** The Node release line the project runs on: the bot runs on it (.nvmrc, .node-version). */
+const NODE_LINE = Number(process.versions.node.split('.')[0]);
+
+/** The newest published `@types/node` of a release line, or null. */
+function nodeTypesOf(line) {
+  const raw = json(run('npm', ['view', `@types/node@${line}`, 'version', '--json'], { allowFail: true }), null);
+  const versions = (Array.isArray(raw) ? raw : [raw]).filter(v => SAFE_VERSION.test(String(v)) && !String(v).includes('-'));
+  return versions.reduce((top, v) => (top && !lower(top, v) ? top : v), null);
+}
+
+/**
+ * `@types/node` follows Node's release lines: its major is the runtime's. A later
+ * major types APIs the project's Node does not have, so the update stays on the
+ * line the project runs on — and is dropped when that line has nothing newer.
+ */
+export function alignNodeTypes(list, line = NODE_LINE, newestOf = nodeTypesOf) {
+  return list.flatMap(u => {
+    if (u.name !== '@types/node' || parts(u.latest)?.[0] <= line) return [u];
+    const target = newestOf(line);
+    const level = target && bump(u.current, target);
+    return level ? [{ ...u, latest: target, wanted: target, level }] : [];
+  });
+}
+
 const SEVERITY = ['low', 'moderate', 'high', 'critical'];
 
 /**
@@ -726,7 +750,7 @@ async function update() {
     return;
   }
 
-  const all = outdated();
+  const all = alignNodeTypes(outdated());
   const audited = audit();
   const vulnerable = new Map([...audited].map(([name, a]) => [name, a.severity]));
   const indirect = indirectCandidates(audited);

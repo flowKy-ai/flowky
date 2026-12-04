@@ -1,7 +1,7 @@
 // node --test .github/scripts/flowky-bot.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { indirectCandidates, isolate, rewrite } from './flowky-bot.mjs';
+import { alignNodeTypes, indirectCandidates, isolate, rewrite } from './flowky-bot.mjs';
 
 const PNPM = ['pnpm', 'overrides'];
 
@@ -117,4 +117,23 @@ test('an update the package manager refuses is held back; the others are kept', 
   assert.deepEqual(out.keep.map(u => u.name), ['a', 'c']);
   assert.deepEqual(out.culprits.map(u => [u.name, u.failed]), [['typescript', 'npm install'], ['b', 'test']]);
   assert.equal(out.result.ok, true);
+});
+
+test('@types/node stays on the release line the project runs on', () => {
+  const lines = { 24: '24.12.3' };
+  const newestOf = line => lines[line] ?? null;
+  const types = (current, latest) => ({ name: '@types/node', current, latest, wanted: latest, level: 'major' });
+  const other = { name: 'date-fns', current: '3.6.0', latest: '4.4.0', wanted: '4.4.0', level: 'major' };
+
+  assert.deepEqual(alignNodeTypes([types('22.19.7', '26.6.11'), other], 24, newestOf), [
+    { ...types('22.19.7', '24.12.3') },
+    other
+  ]);
+  assert.deepEqual(alignNodeTypes([types('24.1.0', '26.6.11')], 24, newestOf), [
+    { ...types('24.1.0', '24.12.3'), level: 'minor' }
+  ]);
+  assert.deepEqual(alignNodeTypes([types('24.12.3', '26.6.11')], 24, newestOf), []);
+  assert.deepEqual(alignNodeTypes([types('24.1.0', '24.2.0')], 24, () => assert.fail('no lookup')), [
+    types('24.1.0', '24.2.0')
+  ]);
 });
