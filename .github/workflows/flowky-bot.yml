@@ -148,6 +148,8 @@ jobs:
           git add -- package.json
           # Guarded rather than bare: under `set -e` a false test would exit.
           if [ -f package-lock.json ]; then git add -- package-lock.json; fi
+          # Files the project's `deps:refresh` script derives from the lockfile.
+          if [ -s flowky-bot-files.txt ]; then git add --pathspec-from-file=flowky-bot-files.txt; fi
 
           # -F reads the body verbatim. Command substitution would let backticks
           # and $ in the report run as shell.

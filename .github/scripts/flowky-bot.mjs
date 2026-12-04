@@ -150,18 +150,40 @@ function scripts() {
 }
 
 /**
- * The verification gate. Runs whatever the project already has — we do not
- * invent a command, because a made-up one either fails on every project or
- * passes vacuously on all of them.
+ * The scripts that make up the verification gate. Runs whatever the project
+ * already has — we do not invent a command, because a made-up one either fails
+ * on every project or passes vacuously on all of them.
+ *
+ * A `verify` script is the project's own statement of what green means, and is
+ * run alone. Without one the gate is guessed from the conventional names, and
+ * the guess misses tests kept under other names: flowky-vscode keeps its tests
+ * in `test:unit`, `test:bridge` and `test:claude`, so a guessed gate ran lint and
+ * typecheck only and called an update that broke CI verified.
  */
-function verify() {
+function gate() {
   const s = scripts();
-  const steps = ['build', 'test', 'lint', 'typecheck'].filter(n => s[n]);
-  if (steps.length === 0) return { ok: true, steps: [], note: 'no build, test, lint or typecheck script' };
+  if (s.verify) return ['verify'];
+  return ['build', 'test', 'lint', 'typecheck'].filter(n => s[n]);
+}
+
+function verify() {
+  // Files derived from the lockfile are regenerated first, so the gate checks
+  // them as they will be committed.
+  const steps = [...(scripts()['deps:refresh'] ? ['deps:refresh'] : []), ...gate()];
+  if (steps.length === 0) return { ok: true, steps: [], note: 'no verify, build, test, lint or typecheck script' };
 
   for (const step of steps) {
     try {
+      const before = step === 'deps:refresh' ? changedFiles() : null;
       run('npm', ['run', step, '--if-present']);
+      if (before) {
+        // Only what the refresh itself rewrote: the install may have touched
+        // other tracked files, which are not the refresh's to commit.
+        const after = changedFiles();
+        refreshed = [...after.keys()].filter(
+          f => f !== 'package.json' && f !== 'package-lock.json' && before.get(f) !== after.get(f)
+        );
+      }
     } catch (err) {
       const output = `${err.stdout ?? ''}${err.stderr ?? ''}`;
       return { ok: false, failed: step, steps, output: output.slice(-4000) };
@@ -170,15 +192,67 @@ function verify() {
   return { ok: true, steps };
 }
 
+/**
+ * Tracked files that `deps:refresh` rewrote for the current install — files
+ * derived from the lockfile, such as a third-party notices file. They belong in
+ * the same commit as the lockfile, and are reset with it between attempts.
+ */
+let refreshed = [];
+
+/** Tracked files that differ from the last commit, each with its content hash ('' when deleted). */
+function changedFiles() {
+  const names = run('git', ['diff', '--name-only', '--relative'])
+    .split('\n')
+    .map(f => f.trim())
+    .filter(Boolean);
+  const out = new Map();
+  for (const f of names) {
+    out.set(f, existsSync(`${CWD}/${f}`) ? run('git', ['hash-object', '--', f]).trim() : '');
+  }
+  return out;
+}
+
+/** Restores the manifest, the lockfile and whatever the last refresh rewrote. */
+function reset() {
+  run('git', ['checkout', '--', 'package.json', 'package-lock.json', ...refreshed], { allowFail: true });
+  refreshed = [];
+}
+
+/**
+ * How package.json writes a version range: '' for an exact pin, or its prefix.
+ * npm saves every install with `^` by default, which would quietly turn an
+ * exact pin, or a `~` range, into a `^` range. Null when the range is anything
+ * else, which npm's default then writes.
+ */
+const declared = (() => {
+  if (!existsSync(`${CWD}/package.json`)) return new Map();
+  const pkg = json(readFileSync(`${CWD}/package.json`, 'utf8'), {});
+  const out = new Map();
+  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    for (const [name, range] of Object.entries(pkg[section] ?? {})) {
+      const m = /^([~^]?)\d+\.\d+\.\d+$/.exec(String(range));
+      out.set(name, m ? m[1] : null);
+    }
+  }
+  return out;
+})();
+
 function install(set) {
+  reset();
   if (set.length === 0) {
-    run('git', ['checkout', '--', 'package.json', 'package-lock.json'], { allowFail: true });
     run('npm', ['ci'], { allowFail: true });
     return;
   }
-  const specs = set.map(u => assertSafeSpec(u.name, u.latest));
-  run('git', ['checkout', '--', 'package.json', 'package-lock.json'], { allowFail: true });
-  run('npm', ['install', '--no-audit', '--no-fund', ...specs]);
+  // One install per range style, so each package keeps the one it was declared with.
+  const byPrefix = new Map();
+  for (const u of set) {
+    const prefix = declared.get(u.name) ?? '^';
+    byPrefix.set(prefix, [...(byPrefix.get(prefix) ?? []), assertSafeSpec(u.name, u.latest)]);
+  }
+  for (const [prefix, specs] of byPrefix) {
+    const style = prefix === '' ? ['--save-exact'] : [`--save-prefix=${prefix}`];
+    run('npm', ['install', '--no-audit', '--no-fund', ...style, ...specs]);
+  }
 }
 
 /**
@@ -400,6 +474,9 @@ async function update() {
   // The workflow gives this job no credential: it runs the updated dependencies'
   // code, so it summarises afterwards with `--narrate`, from these facts.
   const summary = process.env.ANTHROPIC_API_KEY ? await narrate(keep, held, vulnerable) : null;
+  // What `deps:refresh` rewrote for the updates kept, for the workflow to commit
+  // with the manifest and the lockfile.
+  writeFileSync(`${CWD}/flowky-bot-files.txt`, refreshed.map(f => `${f}\n`).join(''));
   writeFileSync(`${CWD}/flowky-bot-report.md`, render(keep, deferred, culprits, vulnerable, summary, false, preexisting));
 
   const pick = ({ name, current, latest, level, failed }) => ({ name, current, latest, level, failed });
@@ -454,8 +531,15 @@ function render(applied, deferredMajors, culprits, vuln, summary, dryRun, preexi
     }
     L.push('');
     if (!dryRun) {
-      L.push('Every row above was applied together and the project’s own build, test, lint');
-      L.push('and typecheck scripts passed with all of them in place.');
+      const steps = gate();
+      L.push(
+        steps.length === 0
+          ? 'Every row above was applied together. This project has no `verify`, `build`, `test`, `lint` or `typecheck` script, so nothing was run against them.'
+          : `Every row above was applied together and the project’s own ${steps.map(s => `\`npm run ${s}\``).join(', ')} passed with all of them in place.`
+      );
+      if (!scripts().verify) {
+        L.push('', 'The gate was guessed from conventional script names. A `verify` script that runs what CI runs makes it exact.');
+      }
       L.push('');
     }
   } else if (!preexistingFailure) {
