@@ -129,7 +129,7 @@ jobs:
 
 A written risk summary is optional, from a job of its own that runs no dependency code. Keyless: a [workload identity federation](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation) rule that trusts this repository's GitHub identity tokens, passed as the inputs `anthropic_federation_rule_id`, `anthropic_organization_id`, `anthropic_service_account_id` and `anthropic_audience`. Or the secret `ANTHROPIC_API_KEY`.
 
-Optional secret: `FLOWKY_BOT_TOKEN` (a fine-grained PAT with contents and pull-requests write) makes CI actually run on the bot's branch, which a pull request opened with `GITHUB_TOKEN` will not do.
+A pull request opened with `GITHUB_TOKEN` does not start CI on the bot's branch; one of these does. Recommended: a GitHub App of your organisation (repository permissions: contents and pull requests, read and write) installed on the repository, its client ID in the `app_client_id` input and its private key in the `FLOWKY_BOT_APP_KEY` secret. Each run takes an installation token after the gate, so nothing expires. Otherwise: `FLOWKY_BOT_TOKEN`, a fine-grained PAT with the same permissions, which expires. Either credential reaches only the step that pushes: the gate, which runs the updated dependencies' code, never holds it.
 
 ## Repositories
 
