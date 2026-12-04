@@ -579,13 +579,14 @@ async function update() {
     return;
   }
 
-  const { keep, culprits, pinned = [], preexisting } = candidates.length
+  const { keep, culprits, pinned = [], preexisting, result } = candidates.length
     ? isolate(candidates, log)
     : { keep: [], culprits: [] };
   const held = [...culprits, ...pinned, ...deferred];
 
   if (preexisting) {
     log('Verification fails on the unmodified tree too. Not opening a pull request — fix the build first.');
+    console.log(`Output of \`${PM} run ${result.failed}\`:\n${result.output}`);
   }
 
   // With an API key in this process (a run by hand), the summary is written here.
@@ -598,7 +599,12 @@ async function update() {
   writeFileSync(`${CWD}/flowky-bot-files.txt`, files.map(f => `${f}\n`).join(''));
   writeFileSync(
     `${CWD}/flowky-bot-report.md`,
-    render(keep, deferred, culprits, vulnerable, summary, false, preexisting, pinned, candidates.length)
+    render(keep, deferred, culprits, vulnerable, summary, false, {
+      preexisting,
+      pinned,
+      tried: candidates.length,
+      failure: preexisting ? result : null
+    })
   );
 
   const pick = ({ name, current, latest, level, failed, resolved }) => ({ name, current, latest, level, failed, resolved });
@@ -628,13 +634,35 @@ function emit(name, value) {
 
 /* ---------------------------------------------------------------- report -- */
 
-function render(applied, deferredMajors, culprits, vuln, summary, dryRun, preexistingFailure, pinned = [], tried = 0) {
+function render(
+  applied,
+  deferredMajors,
+  culprits,
+  vuln,
+  summary,
+  dryRun,
+  { preexisting = false, pinned = [], tried = 0, failure = null } = {}
+) {
   const L = [];
 
-  if (preexistingFailure) {
+  if (preexisting) {
     L.push('> **The build was already failing before any update was applied.**');
     L.push('> No dependency is responsible and nothing has been changed here.');
     L.push('');
+    if (failure?.output) {
+      // A fence longer than any run of tildes in the output, so the output cannot close it.
+      const fence = '~'.repeat(Math.max(3, ...(failure.output.match(/~+/g) ?? []).map(s => s.length + 1)));
+      L.push(
+        `<details><summary>Output of <code>${PM} run ${failure.failed}</code>, last 4,000 characters</summary>`,
+        '',
+        fence,
+        failure.output.trim(),
+        fence,
+        '',
+        '</details>',
+        ''
+      );
+    }
   }
 
   if (summary) {
@@ -664,7 +692,7 @@ function render(applied, deferredMajors, culprits, vuln, summary, dryRun, preexi
       }
       L.push('');
     }
-  } else if (!preexistingFailure) {
+  } else if (!preexisting) {
     L.push('## Nothing applied', '', tried ? 'No update passed verification.' : 'No update to try: every one is breaking.', '');
   }
 
