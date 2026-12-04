@@ -17,6 +17,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
+import { relative, join } from 'node:path';
 
 const CWD = process.cwd();
 const DRY_RUN = process.argv.includes('--dry-run');
@@ -27,15 +28,11 @@ const ALLOW_MAJOR = process.env.FLOWKY_ALLOW_MAJOR === 'true';
 /* ------------------------------------------------------------------ shell -- */
 
 /**
- * `npm outdated` and `npm audit` both exit non-zero when they have something to
- * report, which is the normal case here. Capture output and ignore the code.
- */
-/**
- * On Windows `npm` is a `.cmd` shim, and since the fix for CVE-2024-27980 Node
- * refuses to spawn one without a shell. So Windows gets `shell: true` — which
- * concatenates rather than passes arguments, and would therefore be an
- * injection surface for anything registry-supplied. `assertSafeSpec` below is
- * what makes that safe: nothing unvalidated ever reaches this.
+ * On Windows `npm` and `pnpm` are `.cmd` shims, and since the fix for
+ * CVE-2024-27980 Node refuses to spawn one without a shell. So Windows gets
+ * `shell: true` — which concatenates rather than passes arguments. No
+ * registry-supplied value is ever an argument: versions go into the manifests,
+ * never onto a command line.
  */
 const NEEDS_SHELL = process.platform === 'win32';
 
@@ -49,8 +46,8 @@ function run(cmd, args, { allowFail = false } = {}) {
       shell: NEEDS_SHELL
     });
   } catch (err) {
-    // A non-zero exit is expected from `npm outdated` and `npm audit` and is
-    // handled by the caller. A failure to *start* the process is not: it would
+    // A non-zero exit is expected from `outdated` and `audit`, which exit
+    // non-zero when they have something to report, and is handled by the caller. A failure to *start* the process is not: it would
     // otherwise surface as empty output, which parses as "nothing to update"
     // and reports success having done nothing at all.
     if (err.status === undefined || err.status === null) {
@@ -62,18 +59,59 @@ function run(cmd, args, { allowFail = false } = {}) {
 }
 
 /**
- * npm package names and versions cannot contain shell metacharacters. Anything
- * that does is not a real package, so refusing it costs nothing and closes the
- * hole the Windows shell above would otherwise open.
+ * A registry version is written into the manifests as is. Anything but a plain
+ * version — a range, a URL, a `file:` or `npm:` spec — is not one, and would
+ * install something other than the release the report names.
  */
-const SAFE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-const SAFE_VERSION = /^[0-9A-Za-z.+-]+$/;
+const SAFE_VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]*)?$/;
 
-function assertSafeSpec(name, version) {
-  if (!SAFE_NAME.test(name) || !SAFE_VERSION.test(version)) {
-    throw new Error(`refusing to install suspicious spec: ${name}@${version}`);
+function assertSafeVersion(name, version) {
+  if (!SAFE_VERSION.test(version)) throw new Error(`refusing to install suspicious version: ${name}@${version}`);
+  return version;
+}
+
+/* -------------------------------------------------------- package manager -- */
+
+/**
+ * The project's package manager, read from its lockfile: 'npm', 'pnpm', or null
+ * for one this does not drive (Yarn, Bun). Running npm in a pnpm workspace
+ * installs a different tree from the one the project ships, and sees only the
+ * root manifest: every verdict drawn from that is about some other project.
+ */
+const PM = existsSync(`${CWD}/pnpm-lock.yaml`)
+  ? 'pnpm'
+  : ['yarn.lock', 'bun.lock', 'bun.lockb'].some(f => existsSync(`${CWD}/${f}`))
+    ? null
+    : 'npm';
+const LOCKFILE = PM === 'pnpm' ? 'pnpm-lock.yaml' : 'package-lock.json';
+
+/** Installs exactly what the lockfile says, or fails. */
+function installLocked() {
+  if (PM === 'pnpm') return run('pnpm', ['install', '--frozen-lockfile']);
+  return run('npm', existsSync(`${CWD}/${LOCKFILE}`) ? ['ci', '--no-audit', '--no-fund'] : ['install', '--no-audit', '--no-fund']);
+}
+
+/**
+ * Every manifest the update rewrites, relative to the project with `/`: the root
+ * one, and with pnpm each workspace project's.
+ */
+let manifestList;
+function manifests() {
+  if (!manifestList) {
+    manifestList =
+      PM === 'pnpm'
+        ? json(run('pnpm', ['ls', '--recursive', '--depth', '-1', '--json']), []).map(p =>
+            relative(CWD, join(p.path, 'package.json')).replaceAll('\\', '/')
+          )
+        : ['package.json'];
+    if (!manifestList.includes('package.json')) manifestList.unshift('package.json');
   }
-  return `${name}@${version}`;
+  return manifestList;
+}
+
+/** The manifests and the lockfile: what every update changes. */
+function managed() {
+  return [...manifests(), LOCKFILE];
 }
 
 function json(text, fallback) {
@@ -91,21 +129,34 @@ function parts(v) {
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
 }
 
-/** 'major' | 'minor' | 'patch' | null — null when unparseable or not an upgrade. */
+/**
+ * 'major' | 'minor' | 'patch' | null — null when unparseable or not an upgrade.
+ * 'major' means breaking: under 1.0.0 the leftmost non-zero part is the breaking
+ * one (semver item 4, and how a `^` range reads it), so 0.30 → 0.31 is one.
+ */
 function bump(from, to) {
   const a = parts(from);
   const b = parts(to);
   if (!a || !b) return null;
   if (b[0] !== a[0]) return b[0] > a[0] ? 'major' : null;
-  if (b[1] !== a[1]) return b[1] > a[1] ? 'minor' : null;
-  if (b[2] !== a[2]) return b[2] > a[2] ? 'patch' : null;
+  if (b[1] !== a[1]) return b[1] > a[1] ? (a[0] === 0 ? 'major' : 'minor') : null;
+  if (b[2] !== a[2]) return b[2] > a[2] ? (a[0] === 0 && a[1] === 0 ? 'major' : 'patch') : null;
   return null;
 }
 
 /* --------------------------------------------------------------- discover -- */
 
+/**
+ * The direct dependencies with a newer release. With pnpm, across every
+ * workspace project: one entry per package, whichever projects declare it.
+ */
 function outdated() {
-  const raw = json(run('npm', ['outdated', '--json', '--long'], { allowFail: true }), {});
+  const raw = json(
+    run(PM, PM === 'pnpm' ? ['outdated', '--recursive', '--format', 'json'] : ['outdated', '--json', '--long'], {
+      allowFail: true
+    }),
+    {}
+  );
   const out = [];
 
   for (const [name, value] of Object.entries(raw)) {
@@ -125,20 +176,28 @@ function outdated() {
       latest: entry.latest,
       wanted: entry.wanted ?? entry.latest,
       level,
-      type: entry.type ?? 'dependencies'
+      type: entry.type ?? entry.dependencyType ?? 'dependencies'
     });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Package names with a known advisory, by highest severity. */
-function advisories() {
-  const raw = json(run('npm', ['audit', '--json'], { allowFail: true }), {});
-  const found = new Map();
+const SEVERITY = ['low', 'moderate', 'high', 'critical'];
 
-  for (const [name, v] of Object.entries(raw.vulnerabilities ?? {})) {
-    if (v?.severity && v.severity !== 'info') found.set(name, v.severity);
-  }
+/**
+ * Package names with a known advisory, by highest severity. npm reports
+ * `vulnerabilities` keyed by package; pnpm reports `advisories`, several of
+ * which can name the same package.
+ */
+function advisories() {
+  const raw = json(run(PM, ['audit', '--json'], { allowFail: true }), {});
+  const found = new Map();
+  const add = (name, severity) => {
+    if (SEVERITY.indexOf(severity) > SEVERITY.indexOf(found.get(name) ?? '')) found.set(name, severity);
+  };
+
+  for (const [name, v] of Object.entries(raw.vulnerabilities ?? {})) add(name, v?.severity);
+  for (const v of Object.values(raw.advisories ?? {})) add(v?.module_name, v?.severity);
   return found;
 }
 
@@ -175,14 +234,12 @@ function verify() {
   for (const step of steps) {
     try {
       const before = step === 'deps:refresh' ? changedFiles() : null;
-      run('npm', ['run', step, '--if-present']);
+      run(PM, ['run', step]);
       if (before) {
         // Only what the refresh itself rewrote: the install may have touched
         // other tracked files, which are not the refresh's to commit.
         const after = changedFiles();
-        refreshed = [...after.keys()].filter(
-          f => f !== 'package.json' && f !== 'package-lock.json' && before.get(f) !== after.get(f)
-        );
+        refreshed = [...after.keys()].filter(f => !managed().includes(f) && before.get(f) !== after.get(f));
       }
     } catch (err) {
       const output = `${err.stdout ?? ''}${err.stderr ?? ''}`;
@@ -212,47 +269,74 @@ function changedFiles() {
   return out;
 }
 
-/** Restores the manifest, the lockfile and whatever the last refresh rewrote. */
+/** Restores the manifests, the lockfile and whatever the last refresh rewrote. */
 function reset() {
-  run('git', ['checkout', '--', 'package.json', 'package-lock.json', ...refreshed], { allowFail: true });
+  // Tracked paths only: one missing path would make git restore none of them.
+  const tracked = run('git', ['ls-files', '--', ...managed(), ...refreshed]).split('\n').filter(Boolean);
+  if (tracked.length) run('git', ['checkout', '--', ...tracked]);
   refreshed = [];
 }
 
+/** Escapes a string for use inside a RegExp. */
+const literal = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
 /**
- * How package.json writes a version range: '' for an exact pin, or its prefix.
- * npm saves every install with `^` by default, which would quietly turn an
- * exact pin, or a `~` range, into a `^` range. Null when the range is anything
- * else, which npm's default then writes.
+ * Rewrites, in one manifest's text, each package of `set` to its latest
+ * release, in every dependency section that declares it with a plain version:
+ * an exact pin stays exact, a `~` or `^` range keeps its prefix. Anything else
+ * (`workspace:`, `latest`, a compound range) is left as written. Edits the text
+ * rather than re-serialising the JSON, so nothing else in the file moves.
  */
-const declared = (() => {
-  if (!existsSync(`${CWD}/package.json`)) return new Map();
-  const pkg = json(readFileSync(`${CWD}/package.json`, 'utf8'), {});
-  const out = new Map();
+function rewrite(text, set) {
+  let out = text;
   for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
-    for (const [name, range] of Object.entries(pkg[section] ?? {})) {
-      const m = /^([~^]?)\d+\.\d+\.\d+$/.exec(String(range));
-      out.set(name, m ? m[1] : null);
+    // A dependency section is a flat map of strings: its first `}` closes it.
+    const open = new RegExp(`"${section}"\\s*:\\s*\\{`).exec(out);
+    if (!open) continue;
+    const start = open.index + open[0].length;
+    const end = out.indexOf('}', start);
+    let body = out.slice(start, end);
+    for (const u of set) {
+      const latest = assertSafeVersion(u.name, u.latest);
+      body = body.replace(
+        new RegExp(`("${literal(u.name)}"\\s*:\\s*")([~^]?)\\d+\\.\\d+\\.\\d+(")`),
+        (_, head, prefix, tail) => `${head}${prefix}${latest}${tail}`
+      );
     }
+    out = out.slice(0, start) + body + out.slice(end);
   }
   return out;
-})();
+}
 
+/**
+ * Puts the tree in the state "these updates applied, nothing else": the
+ * manifests are rewritten (keeping each range's style; `npm install pkg@x`
+ * would turn an exact pin into a `^` range), then the lockfile is resolved
+ * against them.
+ */
 function install(set) {
   reset();
   if (set.length === 0) {
-    run('npm', ['ci'], { allowFail: true });
+    installLocked();
     return;
   }
-  // One install per range style, so each package keeps the one it was declared with.
-  const byPrefix = new Map();
-  for (const u of set) {
-    const prefix = declared.get(u.name) ?? '^';
-    byPrefix.set(prefix, [...(byPrefix.get(prefix) ?? []), assertSafeSpec(u.name, u.latest)]);
+  for (const file of manifests()) {
+    const text = readFileSync(`${CWD}/${file}`, 'utf8');
+    const next = rewrite(text, set);
+    if (next !== text) writeFileSync(`${CWD}/${file}`, next);
   }
-  for (const [prefix, specs] of byPrefix) {
-    const style = prefix === '' ? ['--save-exact'] : [`--save-prefix=${prefix}`];
-    run('npm', ['install', '--no-audit', '--no-fund', ...style, ...specs]);
-  }
+  run(PM, PM === 'pnpm' ? ['install', '--no-frozen-lockfile'] : ['install', '--no-audit', '--no-fund']);
+}
+
+/**
+ * The updates of `set` the lockfile does not resolve once the manifests ask for
+ * them: an override pins the package, or no manifest declares it with a plain
+ * version the rewrite could change. Measured, not assumed — the report must not
+ * call an update applied when the tree still holds the old release.
+ */
+function unresolved(set) {
+  const now = new Map(outdated().map(u => [u.name, u.current]));
+  return set.filter(u => now.has(u.name) && now.get(u.name) !== u.latest).map(u => ({ ...u, resolved: now.get(u.name) }));
 }
 
 /**
@@ -278,10 +362,21 @@ function isolate(candidates, log) {
   let keep = candidates.slice();
   const culprits = [];
 
+  // Updates the lockfile does not take are not updates: drop them before the
+  // search, which would otherwise test and report them as applied.
+  install(keep);
+  const pinned = unresolved(keep);
+  for (const u of pinned) log(`  held back \`${u.name}\` — still resolves ${u.resolved} once ${u.latest} is asked for`);
+  keep = keep.filter(u => !pinned.some(p => p.name === u.name));
+  if (keep.length === 0) {
+    install([]);
+    return { keep, culprits, pinned };
+  }
+
   for (let pass = 0; pass < candidates.length; pass++) {
-    install(keep);
+    if (pass > 0 || pinned.length) install(keep);
     const result = verify();
-    if (result.ok) return { keep, culprits, result };
+    if (result.ok) return { keep, culprits, pinned, result };
 
     log(`  verification failed on \`${result.failed}\` with ${keep.length} update(s) — isolating`);
 
@@ -307,7 +402,7 @@ function isolate(candidates, log) {
       // Nothing isolable: the failure predates our changes. Say so rather than
       // blaming a dependency at random.
       install([]);
-      return { keep: [], culprits, result, preexisting: true };
+      return { keep: [], culprits, pinned, result, preexisting: true };
     }
 
     culprits.push({ ...culprit, failed: result.failed });
@@ -316,10 +411,10 @@ function isolate(candidates, log) {
 
     if (keep.length === 0) {
       install([]);
-      return { keep, culprits, result };
+      return { keep, culprits, pinned, result };
     }
   }
-  return { keep, culprits };
+  return { keep, culprits, pinned };
 }
 
 /* -------------------------------------------------------------------- AI -- */
@@ -386,7 +481,7 @@ async function narrate(applied, held, vulnerable) {
         content:
           'You are reviewing a dependency update for a reviewer who has 30 seconds.\n\n' +
           `Applied and verified green:\n${applied.map(u => `- ${u.name} ${u.current} to ${u.latest} (${u.level}${vulnerable.has(u.name) ? `, fixes a ${vulnerable.get(u.name)} advisory` : ''})`).join('\n') || '- none'}\n\n` +
-          `Held back:\n${held.map(u => `- ${u.name} ${u.current} to ${u.latest} (${u.level}${u.failed ? `, breaks ${u.failed}` : ', major'})`).join('\n') || '- none'}\n\n` +
+          `Held back:\n${held.map(u => `- ${u.name} ${u.current} to ${u.latest} (${u.level}${u.failed ? `, breaks ${u.failed}` : u.resolved ? `, the lockfile still resolves ${u.resolved}` : ', breaking'})`).join('\n') || '- none'}\n\n` +
           'Write at most 120 words of plain prose. Say what actually changed in behaviour and what a reviewer should look at. ' +
           'No headings, no bullet lists, no preamble. If nothing here is risky, say that in one sentence rather than padding.'
       }
@@ -432,11 +527,32 @@ const log = m => {
   console.log(m);
 };
 
+/**
+ * `--install`: installs the current tree as the lockfile has it, with the
+ * project's package manager — the workflow's step before `update`. pnpm comes
+ * from Corepack, at the version the project's `packageManager` field names.
+ */
+function installCurrent() {
+  if (!existsSync(`${CWD}/package.json`)) return console.log('No package.json here — nothing to install.');
+  if (!PM) return console.log('Yarn or Bun lockfile — not installed; the report says why.');
+  if (PM === 'pnpm') run('corepack', ['enable']);
+  console.log(installLocked());
+}
+
 async function update() {
   if (!existsSync(`${CWD}/package.json`)) {
     writeFileSync(`${CWD}/flowky-bot-report.md`, 'No `package.json` here, so there is nothing to update.\n');
     emit('has_changes', 'false');
     console.log('No package.json — nothing to do.');
+    return;
+  }
+  if (!PM) {
+    writeFileSync(
+      `${CWD}/flowky-bot-report.md`,
+      'This project is locked with Yarn or Bun. FlowKy Bot drives npm and pnpm only, so nothing was updated.\n'
+    );
+    emit('has_changes', 'false');
+    console.log('Yarn or Bun lockfile — not supported.');
     return;
   }
 
@@ -463,23 +579,35 @@ async function update() {
     return;
   }
 
-  const { keep, culprits, preexisting } = isolate(candidates, log);
-  const held = [...culprits, ...deferred];
+  const { keep, culprits, pinned = [], preexisting, result } = candidates.length
+    ? isolate(candidates, log)
+    : { keep: [], culprits: [] };
+  const held = [...culprits, ...pinned, ...deferred];
 
   if (preexisting) {
     log('Verification fails on the unmodified tree too. Not opening a pull request — fix the build first.');
+    console.log(`Output of \`${PM} run ${result.failed}\`:\n${result.output}`);
   }
 
   // With an API key in this process (a run by hand), the summary is written here.
   // The workflow gives this job no credential: it runs the updated dependencies'
   // code, so it summarises afterwards with `--narrate`, from these facts.
   const summary = process.env.ANTHROPIC_API_KEY ? await narrate(keep, held, vulnerable) : null;
-  // What `deps:refresh` rewrote for the updates kept, for the workflow to commit
-  // with the manifest and the lockfile.
-  writeFileSync(`${CWD}/flowky-bot-files.txt`, refreshed.map(f => `${f}\n`).join(''));
-  writeFileSync(`${CWD}/flowky-bot-report.md`, render(keep, deferred, culprits, vulnerable, summary, false, preexisting));
+  // What the workflow commits: the manifests, the lockfile and what
+  // `deps:refresh` rewrote for the updates kept.
+  const files = [...managed().filter(f => existsSync(`${CWD}/${f}`)), ...refreshed];
+  writeFileSync(`${CWD}/flowky-bot-files.txt`, files.map(f => `${f}\n`).join(''));
+  writeFileSync(
+    `${CWD}/flowky-bot-report.md`,
+    render(keep, deferred, culprits, vulnerable, summary, false, {
+      preexisting,
+      pinned,
+      tried: candidates.length,
+      failure: preexisting ? result : null
+    })
+  );
 
-  const pick = ({ name, current, latest, level, failed }) => ({ name, current, latest, level, failed });
+  const pick = ({ name, current, latest, level, failed, resolved }) => ({ name, current, latest, level, failed, resolved });
   emit(
     'facts',
     summary || keep.length + held.length === 0
@@ -498,7 +626,7 @@ async function update() {
   );
 }
 
-await (NARRATE === -1 ? update() : narrateFromFacts());
+await (process.argv.includes('--install') ? installCurrent() : NARRATE === -1 ? update() : narrateFromFacts());
 
 function emit(name, value) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
@@ -506,13 +634,35 @@ function emit(name, value) {
 
 /* ---------------------------------------------------------------- report -- */
 
-function render(applied, deferredMajors, culprits, vuln, summary, dryRun, preexistingFailure) {
+function render(
+  applied,
+  deferredMajors,
+  culprits,
+  vuln,
+  summary,
+  dryRun,
+  { preexisting = false, pinned = [], tried = 0, failure = null } = {}
+) {
   const L = [];
 
-  if (preexistingFailure) {
+  if (preexisting) {
     L.push('> **The build was already failing before any update was applied.**');
     L.push('> No dependency is responsible and nothing has been changed here.');
     L.push('');
+    if (failure?.output) {
+      // A fence longer than any run of tildes in the output, so the output cannot close it.
+      const fence = '~'.repeat(Math.max(3, ...(failure.output.match(/~+/g) ?? []).map(s => s.length + 1)));
+      L.push(
+        `<details><summary>Output of <code>${PM} run ${failure.failed}</code>, last 4,000 characters</summary>`,
+        '',
+        fence,
+        failure.output.trim(),
+        fence,
+        '',
+        '</details>',
+        ''
+      );
+    }
   }
 
   if (summary) {
@@ -535,15 +685,26 @@ function render(applied, deferredMajors, culprits, vuln, summary, dryRun, preexi
       L.push(
         steps.length === 0
           ? 'Every row above was applied together. This project has no `verify`, `build`, `test`, `lint` or `typecheck` script, so nothing was run against them.'
-          : `Every row above was applied together and the project’s own ${steps.map(s => `\`npm run ${s}\``).join(', ')} passed with all of them in place.`
+          : `Every row above was applied together and the project’s own ${steps.map(s => `\`${PM} run ${s}\``).join(', ')} passed with all of them in place.`
       );
       if (!scripts().verify) {
         L.push('', 'The gate was guessed from conventional script names. A `verify` script that runs what CI runs makes it exact.');
       }
       L.push('');
     }
-  } else if (!preexistingFailure) {
-    L.push('## Nothing applied', '', 'No update passed verification.', '');
+  } else if (!preexisting) {
+    L.push('## Nothing applied', '', tried ? 'No update passed verification.' : 'No update to try: every one is breaking.', '');
+  }
+
+  if (pinned.length) {
+    L.push('## Held back — the lockfile keeps the old version', '');
+    L.push('| Package | From | To | Still resolves |');
+    L.push('|---|---|---|---|');
+    for (const u of pinned) L.push(`| \`${u.name}\` | ${u.current} | ${u.latest} | ${u.resolved} |`);
+    L.push('');
+    L.push('Asked for in the manifests, these still resolve to the old version: an override');
+    L.push('pins them, or no manifest declares them with a plain version. Change that to take them.');
+    L.push('');
   }
 
   if (culprits.length) {
@@ -558,12 +719,12 @@ function render(applied, deferredMajors, culprits, vuln, summary, dryRun, preexi
   }
 
   if (deferredMajors.length) {
-    L.push('## Held back — major versions', '');
+    L.push('## Held back — breaking versions', '');
     L.push('| Package | From | To |');
     L.push('|---|---|---|');
     for (const u of deferredMajors) L.push(`| \`${u.name}\` | ${u.current} | ${u.latest} |`);
     L.push('');
-    L.push('Majors are not applied automatically. A major with a live advisory is the one');
+    L.push('Majors, and under 1.0 minors, are not applied automatically. One with a live advisory is the');
     L.push('exception — that gets taken and flagged, because an unpatched vulnerability is');
     L.push('worse than a breaking change you were warned about.');
     L.push('');

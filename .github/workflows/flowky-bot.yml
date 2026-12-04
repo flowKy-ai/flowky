@@ -27,6 +27,11 @@ on:
       working_directory:
         type: string
         default: '.'
+      # Each isolation step runs the whole gate: a project whose gate takes
+      # minutes (a production build) needs more than the default.
+      timeout_minutes:
+        type: number
+        default: 45
       # Optional, the keyless way to the written summary: workload identity
       # federation. A rule in the Claude Console trusts GitHub's identity tokens
       # of the calling repository and workflow; the caller grants
@@ -68,7 +73,7 @@ jobs:
   update:
     name: Verify and propose updates
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.timeout_minutes || 45 }}
     permissions:
       contents: write
       pull-requests: write
@@ -99,18 +104,14 @@ jobs:
         with:
           node-version: ${{ inputs.node_version || '22' }}
 
+      # With the project's own package manager, read from its lockfile (npm or
+      # pnpm). A repository with no manifest is a valid thing to point this at:
+      # the bot reports that cleanly, so the install does not fail the run.
       - name: Install the current tree
         working-directory: ${{ inputs.working_directory || '.' }}
-        run: |
-          # A repository with no manifest is a valid thing to point this at —
-          # the org calls this workflow from every repo, including ones that
-          # carry no npm dependencies at all. The bot itself reports that
-          # cleanly, so the install must not fail the run before it gets there.
-          if [ ! -f package.json ]; then
-            echo "No package.json here — nothing to install."
-            exit 0
-          fi
-          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: node "$GITHUB_WORKSPACE/.flowky-bot/.github/scripts/flowky-bot.mjs" --install
 
       # No Claude credential here: this job runs the updated dependencies' own
       # code. The `summary` job below writes the summary.
@@ -145,11 +146,9 @@ jobs:
           git config user.email 'flowky-bot@users.noreply.github.com'
           git checkout -B "$BRANCH"
 
-          git add -- package.json
-          # Guarded rather than bare: under `set -e` a false test would exit.
-          if [ -f package-lock.json ]; then git add -- package-lock.json; fi
-          # Files the project's `deps:refresh` script derives from the lockfile.
-          if [ -s flowky-bot-files.txt ]; then git add --pathspec-from-file=flowky-bot-files.txt; fi
+          # The manifests, the lockfile and what `deps:refresh` derived from it,
+          # as the bot listed them: nothing else in the tree.
+          git add --pathspec-from-file=flowky-bot-files.txt
 
           # -F reads the body verbatim. Command substitution would let backticks
           # and $ in the report run as shell.
