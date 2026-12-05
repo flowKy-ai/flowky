@@ -182,8 +182,23 @@ function outdated() {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** The Node release line the project runs on: the bot runs on it (.nvmrc, .node-version). */
-const NODE_LINE = Number(process.versions.node.split('.')[0]);
+/**
+ * The oldest Node release line the project supports: the lowest major its root
+ * manifest's `engines.node` admits, else the line the bot runs on (the
+ * project's .nvmrc or .node-version). An extension whose host runs Node 18
+ * declares `>=18`, though it is developed on a later Node.
+ */
+export function nodeLine(engines, running = process.versions.node) {
+  const floors = String(engines ?? '')
+    .split('||')
+    .map(range => /^\s*(?:>=|\^|~|=)?\s*v?(\d+)(?:\.(?:\d+|x|\*))*\s*(?:$|<|\s)/.exec(range)?.[1])
+    .filter(Boolean)
+    .map(Number);
+  return floors.length ? Math.min(...floors) : Number(String(running).split('.')[0]);
+}
+const NODE_LINE = nodeLine(
+  json(existsSync(`${CWD}/package.json`) ? readFileSync(`${CWD}/package.json`, 'utf8') : '', {})?.engines?.node
+);
 
 /** The newest published `@types/node` of a release line, or null. */
 function nodeTypesOf(line) {
@@ -194,8 +209,8 @@ function nodeTypesOf(line) {
 
 /**
  * `@types/node` follows Node's release lines: its major is the runtime's. A later
- * major types APIs the project's Node does not have, so the update stays on the
- * line the project runs on — and is dropped when that line has nothing newer.
+ * major types APIs the oldest Node the project supports does not have, so the
+ * update stays on that line — and is dropped when that line has nothing newer.
  */
 export function alignNodeTypes(list, line = NODE_LINE, newestOf = nodeTypesOf) {
   return list.flatMap(u => {
