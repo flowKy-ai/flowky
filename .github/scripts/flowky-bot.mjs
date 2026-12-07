@@ -189,12 +189,17 @@ function outdated() {
  * declares `>=18`, though it is developed on a later Node.
  */
 export function nodeLine(engines, running = process.versions.node) {
+  return nodeFloor(engines) ?? Number(String(running).split('.')[0]);
+}
+
+/** The lowest Node major an `engines.node` range admits, or null when it names none. */
+export function nodeFloor(engines) {
   const floors = String(engines ?? '')
     .split('||')
     .map(range => /^\s*(?:>=|\^|~|=)?\s*v?(\d+)(?:\.(?:\d+|x|\*))*\s*(?:$|<|\s)/.exec(range)?.[1])
     .filter(Boolean)
     .map(Number);
-  return floors.length ? Math.min(...floors) : Number(String(running).split('.')[0]);
+  return floors.length ? Math.min(...floors) : null;
 }
 const NODE_LINE = nodeLine(
   json(existsSync(`${CWD}/package.json`) ? readFileSync(`${CWD}/package.json`, 'utf8') : '', {})?.engines?.node
@@ -218,6 +223,46 @@ export function alignNodeTypes(list, line = NODE_LINE, newestOf = nodeTypesOf) {
     const target = newestOf(line);
     const level = target && bump(u.current, target);
     return level ? [{ ...u, latest: target, wanted: target, level }] : [];
+  });
+}
+
+/**
+ * Every stable release of a package with the `engines.node` it declares, oldest
+ * first. `@x` matches every release but prereleases, with no character a
+ * shell reads (Windows runs npm through one). `@*` answers the latest alone.
+ */
+function releasesOf(name) {
+  if (!SAFE_NAME.test(name)) return [];
+  const raw = json(run('npm', ['view', `${name}@x`, 'version', 'engines', '--json'], { allowFail: true }), []);
+  // One match comes back as an object, or as the bare version when it declares no engines.
+  return (Array.isArray(raw) ? raw : [raw])
+    .map(r => (typeof r === 'string' ? { version: r } : r))
+    .filter(r => SAFE_VERSION.test(String(r?.version)) && !String(r.version).includes('-'))
+    .map(r => ({ version: r.version, node: r.engines?.node }))
+    .sort((a, b) => (lower(a.version, b.version) ? -1 : lower(b.version, a.version) ? 1 : 0));
+}
+
+/**
+ * An update whose release no longer runs on the oldest Node the project supports
+ * (its `engines.node` starts above that line) goes only as far as the newest
+ * release that still does, and is dropped when none above the current one does:
+ * marked 16 asks for Node 20, and a VS Code extension whose host runs Node 18
+ * cannot load it, whatever Node its tests run on.
+ */
+export function capToEngines(list, line = NODE_LINE, releases = releasesOf, note = log) {
+  return list.flatMap(u => {
+    if (u.indirect) return [u];
+    const runs = r => (nodeFloor(r.node) ?? line) <= line;
+    const all = releases(u.name);
+    const latest = all.find(r => r.version === u.latest);
+    if (!latest || runs(latest)) return [u];
+    const target = all.filter(r => runs(r) && lower(u.current, r.version) && lower(r.version, u.latest)).at(-1);
+    const level = target && bump(u.current, target.version);
+    if (!level) {
+      note(`  held back \`${u.name}\` — ${u.latest} needs Node ${nodeFloor(latest.node)}, the project supports ${line}`);
+      return [];
+    }
+    return [{ ...u, latest: target.version, wanted: target.version, level }];
   });
 }
 
@@ -765,7 +810,7 @@ async function update() {
     return;
   }
 
-  const all = alignNodeTypes(outdated());
+  const all = capToEngines(alignNodeTypes(outdated()));
   const audited = audit();
   const vulnerable = new Map([...audited].map(([name, a]) => [name, a.severity]));
   const indirect = indirectCandidates(audited);

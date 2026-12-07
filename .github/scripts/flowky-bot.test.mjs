@@ -1,7 +1,7 @@
 // node --test .github/scripts/flowky-bot.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { alignNodeTypes, indirectCandidates, isolate, nodeLine, rewrite } from './flowky-bot.mjs';
+import { alignNodeTypes, capToEngines, indirectCandidates, isolate, nodeFloor, nodeLine, rewrite } from './flowky-bot.mjs';
 
 const PNPM = ['pnpm', 'overrides'];
 
@@ -145,4 +145,45 @@ test('the Node line is the oldest engines.node admits, else the running one', ()
   assert.equal(nodeLine('>= 18 <23', '22.1.0'), 18);
   assert.equal(nodeLine(undefined, '24.1.0'), 24);
   assert.equal(nodeLine('*', '22.1.0'), 22);
+});
+
+test('an update goes no further than the newest release that runs on the oldest Node supported', () => {
+  const marked = [
+    { version: '15.0.12', node: '>= 18' },
+    { version: '15.0.13', node: '>= 18' },
+    { version: '16.0.0', node: '>= 20' },
+    { version: '17.0.1', node: '>= 20' }
+  ];
+  const releases = { marked, plain: [{ version: '2.0.0' }], gone: [{ version: '1.0.0', node: '>=18' }, { version: '2.0.0', node: '>=22' }] };
+  const notes = [];
+  const update = (name, current, latest, level = 'major') => ({ name, current, latest, wanted: latest, level });
+  const out = capToEngines(
+    [
+      update('marked', '15.0.12', '17.0.1'),
+      update('plain', '1.0.0', '2.0.0'),
+      update('gone', '1.0.0', '2.0.0'),
+      update('unlisted', '1.0.0', '2.0.0'),
+      { name: 'ws', current: '8.1.0', latest: '>=8.2.0', level: 'indirect', indirect: true }
+    ],
+    18,
+    name => releases[name] ?? [],
+    m => notes.push(m)
+  );
+  assert.deepEqual(out, [
+    update('marked', '15.0.12', '15.0.13', 'patch'),
+    update('plain', '1.0.0', '2.0.0'),
+    update('unlisted', '1.0.0', '2.0.0'),
+    { name: 'ws', current: '8.1.0', latest: '>=8.2.0', level: 'indirect', indirect: true }
+  ]);
+  assert.deepEqual(notes, ['  held back `gone` — 2.0.0 needs Node 22, the project supports 18']);
+  assert.deepEqual(capToEngines([update('marked', '15.0.12', '17.0.1')], 20, () => marked, () => assert.fail('nothing held')), [
+    update('marked', '15.0.12', '17.0.1')
+  ]);
+});
+
+test('the Node floor of a range is its lowest major, or none', () => {
+  assert.equal(nodeFloor('>= 20'), 20);
+  assert.equal(nodeFloor('^18.18.0 || ^20.9.0 || >=21.1.0'), 18);
+  assert.equal(nodeFloor('*'), null);
+  assert.equal(nodeFloor(undefined), null);
 });
